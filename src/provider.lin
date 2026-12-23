@@ -1,0 +1,23 @@
+//! Default native provider and top-level convenience entry point.
+
+/// Native system information provider backed by Linux `/proc` or honest host fallbacks.
+pub struct NativeSysInfoProvider {}
+
+def NativeSysInfoProvider {
+	/// Creates a new `NativeSysInfoProvider`.
+	pub fun New() -> NativeSysInfoProvider {
+		NativeSysInfoProvider{}
+	}
+}
+
+def NativeSysInfoProvider: SysInfoProvider {
+	/// Collects a snapshot from the current host without spawning external processes.
+	pub fun Collect(self) -> SystemSnapshot {
+		CollectNativeSnapshot()
+	}
+}
+
+/// Collects a point-in-time `SystemSnapshot` from the current host.
+pub fun CollectSnapshot() -> SystemSnapshot {
+	CollectNativeSnapshot()
+}

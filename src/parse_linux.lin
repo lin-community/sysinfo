@@ -1,0 +1,416 @@
+//! Pure Sans-IO Linux `/proc` parsers with strict size, NUL, and overflow checks.
+//!
+//! Works identically across all build targets including `wasm32` and `js`.
+
+import core.math
+import std.strings
+
+fun ValidateInput(text: String, maxBytes: I64, name: String) -> Unit ! SysInfoError {
+	let n = text.Len()
+	if n > maxBytes {
+		return .Err(SysInfoError.New(.LimitExceeded, name + " exceeds limit of " + maxBytes.ToString() + " bytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		if text.ByteAt(i) == 0u8 {
+			return .Err(SysInfoError.New(.Parse, name + " contains NUL byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun TrimLineBounds(text: String, start: I64, end: I64) -> struct(I64, I64) {
+	var s = start
+	var e = end
+	for s < e && text.ByteAt(s).IsAsciiSpace() {
+		s += 1
+	}
+	for e > s && text.ByteAt(e - 1).IsAsciiSpace() {
+		e -= 1
+	}
+	.(s, e)
+}
+
+fun NextToken(text: String, start: I64, end: I64) -> struct(I64, I64, I64) {
+	var s = start
+	for s < end && text.ByteAt(s).IsAsciiSpace() {
+		s += 1
+	}
+	var t = s
+	for t < end && !text.ByteAt(t).IsAsciiSpace() {
+		t += 1
+	}
+	.(s, t, t)
+}
+
+fun FindColon(text: String, start: I64, end: I64) -> ?I64 {
+	var i = start
+	for i < end {
+		if text.ByteAt(i) == b':' { return .Some(i) }
+		i += 1
+	}
+	.None
+}
+
+fun FindNewline(text: String, start: I64, n: I64) -> I64 {
+	var i = start
+	for i < n {
+		if text.ByteAt(i) == b'\n' { return i }
+		i += 1
+	}
+	n
+}
+
+fun ParseNonNegI64(tok: String, field: String) -> I64 ! SysInfoError {
+	if tok.Len() == 0 {
+		return .Err(SysInfoError.New(.Parse, "missing integer for " + field))
+	}
+	// Reject leading '+' or '-' to enforce unsigned counter grammar.
+	let first = tok.ByteAt(0)
+	if first < b'0' || first > b'9' {
+		return .Err(SysInfoError.New(.Parse, "invalid integer for " + field))
+	}
+	match I64.Parse(tok) {
+		.Some(v) => {
+			if v < 0 {
+				return .Err(SysInfoError.New(.Parse, "negative integer for " + field))
+			}
+			.Ok(v)
+		}
+		.None => .Err(SysInfoError.New(.Parse, "integer overflow or syntax error for " + field))
+	}
+}
+
+fun ParseSizeToBytes(text: String, valStart: I64, valEnd: I64, field: String) -> I64 ! SysInfoError {
+	let t1 = NextToken(text, valStart, valEnd)
+	let numStart = t1.0
+	let numEnd = t1.1
+	if numStart >= numEnd {
+		return .Err(SysInfoError.New(.Parse, "missing value for " + field))
+	}
+	let rawVal = try ParseNonNegI64(text.Slice(numStart, numEnd), field)
+	let t2 = NextToken(text, t1.2, valEnd)
+	let unitStart = t2.0
+	let unitEnd = t2.1
+	if unitStart >= unitEnd {
+		return match rawVal.CheckedMul(1024) {
+			.Some(v) => .Ok(v)
+			.None => .Err(SysInfoError.New(.Parse, "byte conversion overflow for " + field))
+		}
+	}
+	let unit = text.Slice(unitStart, unitEnd)
+	let mult: I64 = if unit == "kB" || unit == "kb" || unit == "KB" || unit == "KiB" {
+		1024
+	} else if unit == "B" || unit == "b" {
+		1
+	} else if unit == "MB" || unit == "mB" || unit == "MiB" {
+		1048576
+	} else if unit == "GB" || unit == "gB" || unit == "GiB" {
+		1073741824
+	} else {
+		return .Err(SysInfoError.New(.Parse, "unsupported unit '" + unit + "' for " + field))
+	}
+	match rawVal.CheckedMul(mult) {
+		.Some(v) => .Ok(v)
+		.None => .Err(SysInfoError.New(.Parse, "byte conversion overflow for " + field))
+	}
+}
+
+fun ParseNonNegFiniteF64(tok: String, field: String) -> F64 ! SysInfoError {
+	if tok.Len() == 0 {
+		return .Err(SysInfoError.New(.Parse, "missing float for " + field))
+	}
+	match F64.Parse(tok) {
+		.Some(v) => {
+			if !math.IsFinite(v) || v < 0.0 {
+				return .Err(SysInfoError.New(.Parse, "invalid non-negative finite float for " + field))
+			}
+			.Ok(v)
+		}
+		.None => .Err(SysInfoError.New(.Parse, "malformed float for " + field))
+	}
+}
+
+fun SatAdd(a: I64, b: I64) -> I64 {
+	match a.CheckedAdd(b) {
+		.Some(v) => v
+		.None => I64.MAX
+	}
+}
+
+/// Parses Linux `/proc/meminfo` text into `MemoryInfo`.
+///
+/// Requires `MemTotal`. If `MemAvailable` is absent (pre-3.14 kernels), estimates it
+/// from `MemFree + Buffers + Cached + SReclaimable`, clamped to `totalBytes`.
+pub fun ParseLinuxMemInfo(text: String) -> MemoryInfo ! SysInfoError {
+	try ValidateInput(text, MAX_MEMINFO_BYTES, "meminfo")
+	let n = text.Len()
+	var pos: I64 = 0
+	var hasTotal = false
+	var hasAvailable = false
+	var totalBytes: I64 = 0
+	var availableBytes: I64 = 0
+	var memFree: I64 = 0
+	var buffers: I64 = 0
+	var cached: I64 = 0
+	var reclaimable: I64 = 0
+	var swapTotal: I64 = 0
+	var swapFree: I64 = 0
+
+	for pos < n {
+		let nl = FindNewline(text, pos, n)
+		var lineEnd = nl
+		if lineEnd > pos && text.ByteAt(lineEnd - 1) == b'\r' {
+			lineEnd -= 1
+		}
+		let bounds = TrimLineBounds(text, pos, lineEnd)
+		pos = nl + 1
+		if bounds.0 >= bounds.1 { continue }
+		let colon = match FindColon(text, bounds.0, bounds.1) {
+			.Some(idx) => idx
+			.None => continue
+		}
+		let kb = TrimLineBounds(text, bounds.0, colon)
+		let key = text.Slice(kb.0, kb.1)
+		let valStart = colon + 1
+		let valEnd = bounds.1
+		if key == "MemTotal" {
+			totalBytes = try ParseSizeToBytes(text, valStart, valEnd, "MemTotal")
+			hasTotal = true
+		} else if key == "MemAvailable" {
+			availableBytes = try ParseSizeToBytes(text, valStart, valEnd, "MemAvailable")
+			hasAvailable = true
+		} else if key == "MemFree" {
+			memFree = try ParseSizeToBytes(text, valStart, valEnd, "MemFree")
+		} else if key == "Buffers" {
+			buffers = try ParseSizeToBytes(text, valStart, valEnd, "Buffers")
+		} else if key == "Cached" {
+			cached = try ParseSizeToBytes(text, valStart, valEnd, "Cached")
+		} else if key == "SReclaimable" {
+			reclaimable = try ParseSizeToBytes(text, valStart, valEnd, "SReclaimable")
+		} else if key == "SwapTotal" {
+			swapTotal = try ParseSizeToBytes(text, valStart, valEnd, "SwapTotal")
+		} else if key == "SwapFree" {
+			swapFree = try ParseSizeToBytes(text, valStart, valEnd, "SwapFree")
+		}
+	}
+
+	if !hasTotal {
+		return .Err(SysInfoError.New(.Parse, "meminfo missing MemTotal"))
+	}
+	if !hasAvailable {
+		let est = SatAdd(SatAdd(memFree, buffers), SatAdd(cached, reclaimable))
+		availableBytes = if est > totalBytes { totalBytes } else { est }
+	} else if availableBytes > totalBytes {
+		availableBytes = totalBytes
+	}
+	let usedBytes = if totalBytes >= availableBytes { totalBytes - availableBytes } else { 0 }
+	let clampedSwapFree = if swapFree > swapTotal { swapTotal } else { swapFree }
+	.Ok(MemoryInfo{
+		totalBytes: totalBytes
+		availableBytes: availableBytes
+		usedBytes: usedBytes
+		swapTotalBytes: swapTotal
+		swapFreeBytes: clampedSwapFree
+	})
+}
+
+/// Parses Linux `/proc/loadavg` text into `(load1m, load5m, load15m)`.
+pub fun ParseLinuxLoadAvg(text: String) -> struct(F64, F64, F64) ! SysInfoError {
+	try ValidateInput(text, MAX_LOADAVG_BYTES, "loadavg")
+	let n = text.Len()
+	var pos: I64 = 0
+	var lineStart: I64 = 0
+	var lineEnd: I64 = 0
+	var found = false
+	for pos < n {
+		let nl = FindNewline(text, pos, n)
+		var end = nl
+		if end > pos && text.ByteAt(end - 1) == b'\r' {
+			end -= 1
+		}
+		let b = TrimLineBounds(text, pos, end)
+		pos = nl + 1
+		if b.0 < b.1 {
+			lineStart = b.0
+			lineEnd = b.1
+			found = true
+			break
+		}
+	}
+	if !found { return .Err(SysInfoError.New(.Parse, "loadavg is empty")) }
+
+	let t1 = NextToken(text, lineStart, lineEnd)
+	if t1.0 >= t1.1 {
+		return .Err(SysInfoError.New(.Parse, "loadavg missing 1m load"))
+	}
+	let t2 = NextToken(text, t1.2, lineEnd)
+	if t2.0 >= t2.1 {
+		return .Err(SysInfoError.New(.Parse, "loadavg missing 5m load"))
+	}
+	let t3 = NextToken(text, t2.2, lineEnd)
+	if t3.0 >= t3.1 {
+		return .Err(SysInfoError.New(.Parse, "loadavg missing 15m load"))
+	}
+
+	let l1 = try ParseNonNegFiniteF64(text.Slice(t1.0, t1.1), "loadAvg1m")
+	let l5 = try ParseNonNegFiniteF64(text.Slice(t2.0, t2.1), "loadAvg5m")
+	let l15 = try ParseNonNegFiniteF64(text.Slice(t3.0, t3.1), "loadAvg15m")
+	.Ok(.(l1, l5, l15))
+}
+
+/// Parses Linux `/proc/cpuinfo` text into `CpuInfo` (load averages default to `0.0`).
+pub fun ParseLinuxCpuInfo(text: String) -> CpuInfo ! SysInfoError {
+	try ValidateInput(text, MAX_CPUINFO_BYTES, "cpuinfo")
+	let n = text.Len()
+	var pos: I64 = 0
+	var cores: I64 = 0
+	var modelName = ""
+	var fallbackModel = ""
+
+	for pos < n {
+		let nl = FindNewline(text, pos, n)
+		var lineEnd = nl
+		if lineEnd > pos && text.ByteAt(lineEnd - 1) == b'\r' {
+			lineEnd -= 1
+		}
+		let bounds = TrimLineBounds(text, pos, lineEnd)
+		pos = nl + 1
+		if bounds.0 >= bounds.1 { continue }
+		let colon = match FindColon(text, bounds.0, bounds.1) {
+			.Some(idx) => idx
+			.None => continue
+		}
+		let kb = TrimLineBounds(text, bounds.0, colon)
+		let key = text.Slice(kb.0, kb.1)
+		let vb = TrimLineBounds(text, colon + 1, bounds.1)
+		if key == "processor" {
+			let procVal = text.Slice(vb.0, vb.1)
+			_ = try ParseNonNegI64(procVal, "processor")
+			cores = match cores.CheckedAdd(1) {
+				.Some(v) => v
+				.None => return .Err(SysInfoError.New(.Parse, "cpuinfo core count overflow"))
+			}
+		} else if key == "model name" && modelName.Len() == 0 && vb.0 < vb.1 {
+			modelName = text.Slice(vb.0, vb.1)
+		} else if (key == "Hardware" || key == "Model") && fallbackModel.Len() == 0 && vb.0 < vb.1 {
+			fallbackModel = text.Slice(vb.0, vb.1)
+		}
+	}
+
+	if cores <= 0 {
+		return .Err(SysInfoError.New(.Parse, "cpuinfo missing processor entries"))
+	}
+	let chosenModel = if modelName.Len() > 0 { modelName } else { fallbackModel }
+	.Ok(CpuInfo{
+		logicalCores: cores
+		modelName: chosenModel
+		loadAvg1m: 0.0
+		loadAvg5m: 0.0
+		loadAvg15m: 0.0
+	})
+}
+
+/// Parses Linux `/proc/<pid>/status` text into `ProcessInfo`.
+pub fun ParseLinuxProcStatus(text: String) -> ProcessInfo ! SysInfoError {
+	try ValidateInput(text, MAX_PROC_STATUS_BYTES, "proc status")
+	let n = text.Len()
+	var pos: I64 = 0
+	var hasPid = false
+	var pid: I64 = 0
+	var name = ""
+	var rssBytes: I64 = 0
+	var threads: I64 = 0
+
+	for pos < n {
+		let nl = FindNewline(text, pos, n)
+		var lineEnd = nl
+		if lineEnd > pos && text.ByteAt(lineEnd - 1) == b'\r' {
+			lineEnd -= 1
+		}
+		let bounds = TrimLineBounds(text, pos, lineEnd)
+		pos = nl + 1
+		if bounds.0 >= bounds.1 { continue }
+		let colon = match FindColon(text, bounds.0, bounds.1) {
+			.Some(idx) => idx
+			.None => continue
+		}
+		let kb = TrimLineBounds(text, bounds.0, colon)
+		let key = text.Slice(kb.0, kb.1)
+		let valStart = colon + 1
+		let valEnd = bounds.1
+		if key == "Name" {
+			let vb = TrimLineBounds(text, valStart, valEnd)
+			name = text.Slice(vb.0, vb.1)
+		} else if key == "Pid" {
+			let vb = TrimLineBounds(text, valStart, valEnd)
+			pid = try ParseNonNegI64(text.Slice(vb.0, vb.1), "Pid")
+			hasPid = true
+		} else if key == "VmRSS" {
+			rssBytes = try ParseSizeToBytes(text, valStart, valEnd, "VmRSS")
+		} else if key == "Threads" {
+			let vb = TrimLineBounds(text, valStart, valEnd)
+			threads = try ParseNonNegI64(text.Slice(vb.0, vb.1), "Threads")
+		}
+	}
+
+	if !hasPid { return .Err(SysInfoError.New(.Parse, "proc status missing Pid")) }
+	.Ok(ProcessInfo{
+		pid: pid
+		name: name
+		rssBytes: rssBytes
+		threads: threads
+	})
+}
+
+/// Parses Linux `/proc/uptime` text and returns whole uptime seconds.
+pub fun ParseLinuxUptime(text: String) -> I64 ! SysInfoError {
+	try ValidateInput(text, MAX_UPTIME_BYTES, "uptime")
+	let n = text.Len()
+	let b = TrimLineBounds(text, 0, n)
+	if b.0 >= b.1 { return .Err(SysInfoError.New(.Parse, "uptime is empty")) }
+	let tok = NextToken(text, b.0, b.1)
+	if tok.0 >= tok.1 {
+		return .Err(SysInfoError.New(.Parse, "uptime missing seconds value"))
+	}
+	var i = tok.0
+	var seenDot = false
+	var intDigits: I64 = 0
+	var fracDigits: I64 = 0
+	var seconds: I64 = 0
+	for i < tok.1 {
+		let ch = text.ByteAt(i)
+		if ch == b'.' {
+			if seenDot {
+				return .Err(SysInfoError.New(.Parse, "uptime contains multiple decimal points"))
+			}
+			seenDot = true
+		} else if ch >= b'0' && ch <= b'9' {
+			if !seenDot {
+				intDigits += 1
+				let d = (ch - b'0') as I64
+				let mul = match seconds.CheckedMul(10) {
+					.Some(v) => v
+					.None => return .Err(SysInfoError.New(.Parse, "uptime integer overflow"))
+				}
+				seconds = match mul.CheckedAdd(d) {
+					.Some(v) => v
+					.None => return .Err(SysInfoError.New(.Parse, "uptime integer overflow"))
+				}
+			} else {
+				fracDigits += 1
+			}
+		} else {
+			return .Err(SysInfoError.New(.Parse, "uptime contains invalid character"))
+		}
+		i += 1
+	}
+	if intDigits == 0 {
+		return .Err(SysInfoError.New(.Parse, "uptime missing integer digits"))
+	}
+	if seenDot && fracDigits == 0 {
+		return .Err(SysInfoError.New(.Parse, "uptime has trailing decimal point without digits"))
+	}
+	.Ok(seconds)
+}

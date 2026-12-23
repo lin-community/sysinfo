@@ -1,0 +1,134 @@
+//! Native host collector using `std.os` and bounded `std.fs` reads (zero subprocesses).
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)
+
+import std.fs
+import std.os
+import std.strings
+
+fun ReadFileBounded(path: String, maxBytes: I64) -> String ! SysInfoError {
+	if maxBytes < 0 {
+		return .Err(SysInfoError.New(.LimitExceeded, "negative read limit"))
+	}
+	var f = match fs.File.Open(path) {
+		.Ok(handle) => handle
+		.Err(e) => return .Err(SysInfoError.New(.Io, "failed to open " + path + ": " + e.ToString()))
+	}
+	defer f.Close()
+	let buf = List[U8].New()
+	var total: I64 = 0
+	for true {
+		let remaining = maxBytes - total + 1
+		let chunk = if remaining > 8192 { 8192 } else { remaining }
+		if chunk <= 0 { break }
+		match f.Read(buf, chunk) {
+			.Ok(n) => {
+				if n == 0 { break }
+				total += n
+				if total > maxBytes {
+					return .Err(SysInfoError.New(.LimitExceeded, path + " exceeds limit of " + maxBytes.ToString() + " bytes"))
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				return .Err(SysInfoError.New(.Io, "failed to read " + path + ": " + e.ToString()))
+			}
+		}
+	}
+	if buf.IsEmpty() { return .Ok("") }
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+fun EnvHostnameFallback() -> String {
+	if let .Some(h) = os.LookupEnv("HOSTNAME") {
+		let t = h.Trim()
+		if t.Len() > 0 { return t }
+	}
+	if let .Some(c) = os.LookupEnv("COMPUTERNAME") {
+		let t = c.Trim()
+		if t.Len() > 0 { return t }
+	}
+	""
+}
+
+fun CollectNativeSnapshot() -> SystemSnapshot {
+	let hostOs = os.HostOs()
+	let hostArch = os.HostArch()
+	var snap = SystemSnapshot.Empty()
+	snap.host.os = hostOs
+	snap.host.arch = hostArch
+
+	if BuildTarget.OS == .Linux {
+		match ReadFileBounded("/proc/sys/kernel/hostname", MAX_HOSTNAME_BYTES) {
+			.Ok(raw) => {
+				let trimmed = raw.Trim()
+				snap.host.hostname = if trimmed.Len() > 0 { trimmed } else { EnvHostnameFallback() }
+			}
+			.Err(_) => {
+				snap.host.hostname = EnvHostnameFallback()
+			}
+		}
+		match ReadFileBounded("/proc/uptime", MAX_UPTIME_BYTES) {
+			.Ok(raw) => {
+				match ParseLinuxUptime(raw) {
+					.Ok(sec) => {
+						snap.host.uptimeSec = sec
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		match ReadFileBounded("/proc/meminfo", MAX_MEMINFO_BYTES) {
+			.Ok(raw) => {
+				match ParseLinuxMemInfo(raw) {
+					.Ok(mem) => {
+						snap.memory = mem
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		match ReadFileBounded("/proc/cpuinfo", MAX_CPUINFO_BYTES) {
+			.Ok(raw) => {
+				match ParseLinuxCpuInfo(raw) {
+					.Ok(cpu) => {
+						snap.cpu = cpu
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		match ReadFileBounded("/proc/loadavg", MAX_LOADAVG_BYTES) {
+			.Ok(raw) => {
+				match ParseLinuxLoadAvg(raw) {
+					.Ok(loads) => {
+						snap.cpu.loadAvg1m = loads.0
+						snap.cpu.loadAvg5m = loads.1
+						snap.cpu.loadAvg15m = loads.2
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		match ReadFileBounded("/proc/self/status", MAX_PROC_STATUS_BYTES) {
+			.Ok(raw) => {
+				match ParseLinuxProcStatus(raw) {
+					.Ok(proc) => {
+						snap.process = proc
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		return snap
+	}
+
+	// Non-Linux fallback (macOS / Windows): zero external commands, unavailable counters stay 0.
+	snap.host.hostname = EnvHostnameFallback()
+	snap
+}

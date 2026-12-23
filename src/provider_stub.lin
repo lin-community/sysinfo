@@ -1,0 +1,7 @@
+//! Fallback collector for targets without filesystem or process APIs (e.g. `wasm32`, `js`, bare).
+
+@file:When(!(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS))
+
+fun CollectNativeSnapshot() -> SystemSnapshot {
+	SystemSnapshot.Empty()
+}

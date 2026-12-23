@@ -1,0 +1,10 @@
+[package]
+name = "sysinfo"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Zero-dependency pure-Lin cross-platform system info library with Sans-IO Linux /proc parsers and honest macOS/Windows fallbacks."
+description_zh = "零依赖纯 Lin 跨平台系统监控库，内置 Sans-IO Linux /proc 解析核与零外部子进程的 macOS/Windows 降级快照。"
+license = "Apache-2.0"
+
+[dependencies]

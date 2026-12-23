@@ -1,0 +1,102 @@
+//! Public snapshot types, provider trait, and deterministic mock provider.
+
+/// Basic host identity and uptime metrics.
+pub struct HostInfo {
+	pub os: String
+	pub arch: String
+	pub hostname: String
+	pub uptimeSec: I64
+}
+
+/// System memory and swap counters in bytes.
+pub struct MemoryInfo {
+	pub totalBytes: I64
+	pub availableBytes: I64
+	pub usedBytes: I64
+	pub swapTotalBytes: I64
+	pub swapFreeBytes: I64
+}
+
+/// Logical CPU count, model name, and 1/5/15 minute load averages.
+pub struct CpuInfo {
+	pub logicalCores: I64
+	pub modelName: String
+	pub loadAvg1m: F64
+	pub loadAvg5m: F64
+	pub loadAvg15m: F64
+}
+
+/// Current process identity, resident memory, and thread count.
+pub struct ProcessInfo {
+	pub pid: I64
+	pub name: String
+	pub rssBytes: I64
+	pub threads: I64
+}
+
+/// Complete point-in-time system snapshot.
+pub struct SystemSnapshot {
+	pub host: HostInfo
+	pub cpu: CpuInfo
+	pub memory: MemoryInfo
+	pub process: ProcessInfo
+}
+
+def SystemSnapshot {
+	/// Returns a zeroed snapshot with empty strings and `0` counters.
+	pub fun Empty() -> SystemSnapshot {
+		SystemSnapshot{
+			host: HostInfo{
+				os: ""
+				arch: ""
+				hostname: ""
+				uptimeSec: 0
+			}
+			cpu: CpuInfo{
+				logicalCores: 0
+				modelName: ""
+				loadAvg1m: 0.0
+				loadAvg5m: 0.0
+				loadAvg15m: 0.0
+			}
+			memory: MemoryInfo{
+				totalBytes: 0
+				availableBytes: 0
+				usedBytes: 0
+				swapTotalBytes: 0
+				swapFreeBytes: 0
+			}
+			process: ProcessInfo{
+				pid: 0
+				name: ""
+				rssBytes: 0
+				threads: 0
+			}
+		}
+	}
+}
+
+/// Provider abstraction for collecting a `SystemSnapshot`.
+pub trait SysInfoProvider {
+	/// Collects and returns a snapshot of system metrics.
+	fun Collect(self) -> SystemSnapshot
+}
+
+/// Deterministic provider returning a preconfigured snapshot for testing.
+pub struct MockSysInfoProvider {
+	pub snapshot: SystemSnapshot
+}
+
+def MockSysInfoProvider {
+	/// Creates a `MockSysInfoProvider` that always returns `snapshot`.
+	pub fun New(snapshot: SystemSnapshot) -> MockSysInfoProvider {
+		MockSysInfoProvider{ snapshot: snapshot }
+	}
+}
+
+def MockSysInfoProvider: SysInfoProvider {
+	/// Returns the configured snapshot verbatim.
+	pub fun Collect(self) -> SystemSnapshot {
+		self.snapshot
+	}
+}

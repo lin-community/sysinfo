@@ -1,0 +1,52 @@
+//! Error types and input size budgets for `sysinfo`.
+
+/// Maximum accepted byte length for `/proc/meminfo` input.
+pub const MAX_MEMINFO_BYTES: I64 = 262144
+/// Maximum accepted byte length for `/proc/loadavg` input.
+pub const MAX_LOADAVG_BYTES: I64 = 4096
+/// Maximum accepted byte length for `/proc/cpuinfo` input.
+pub const MAX_CPUINFO_BYTES: I64 = 1048576
+/// Maximum accepted byte length for `/proc/self/status` input.
+pub const MAX_PROC_STATUS_BYTES: I64 = 262144
+/// Maximum accepted byte length for `/proc/uptime` input.
+pub const MAX_UPTIME_BYTES: I64 = 4096
+/// Maximum accepted byte length for `/proc/sys/kernel/hostname` input.
+pub const MAX_HOSTNAME_BYTES: I64 = 1024
+
+/// Categorized error kind returned by `sysinfo` parsers and bounded readers.
+pub enum SysInfoErrorKind {
+	Unsupported
+	Parse
+	LimitExceeded
+	Io
+}
+
+def SysInfoErrorKind {
+	/// Formats this error kind as a stable lowercase identifier.
+	pub fun ToString(self) -> String {
+		match self {
+			.Unsupported => "unsupported"
+			.Parse => "parse"
+			.LimitExceeded => "limit_exceeded"
+			.Io => "io"
+		}
+	}
+}
+
+/// Structured error returned by `sysinfo` operations.
+pub struct SysInfoError {
+	pub kind: SysInfoErrorKind
+	pub message: String
+}
+
+def SysInfoError {
+	/// Constructs a new `SysInfoError`.
+	pub fun New(kind: SysInfoErrorKind, message: String) -> SysInfoError {
+		SysInfoError{ kind: kind; message: message }
+	}
+
+	/// Formats this error with its kind prefix and message.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

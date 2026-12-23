@@ -1,0 +1,460 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.fs
+import std.os
+import std.path
+import std.strings
+import std.testing
+
+const SAMPLE_MEMINFO: String = "MemTotal:       16384256 kB\nMemFree:         2048128 kB\nMemAvailable:   10485760 kB\nBuffers:          512000 kB\nCached:          4096000 kB\nSwapCached:            0 kB\nActive:          6123456 kB\nSReclaimable:     256000 kB\nSwapTotal:       4194304 kB\nSwapFree:        3145728 kB\n"
+
+const SAMPLE_MEMINFO_LEGACY: String = "MemTotal:       8388608 kB\r\nMemFree:        1048576 kB\r\nBuffers:         262144 kB\r\nCached:         2097152 kB\r\nSReclaimable:    524288 kB\r\nSwapTotal:      2097152 kB\r\nSwapFree:       2097152 kB\r\n"
+
+const SAMPLE_LOADAVG: String = "0.42 0.37 0.28 2/412 12345\n"
+
+const SAMPLE_CPUINFO_X86: String = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\ncpu MHz\t\t: 2900.000\n\nprocessor\t: 1\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\n\nprocessor\t: 2\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\n\nprocessor\t: 3\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\n"
+
+const SAMPLE_CPUINFO_ARM: String = "processor\t: 0\nBogoMIPS\t: 48.00\nCPU architecture: 8\n\nprocessor\t: 1\nBogoMIPS\t: 48.00\nHardware\t: BCM2711\nModel\t\t: Raspberry Pi 4 Model B Rev 1.4\n"
+
+const SAMPLE_PROC_STATUS: String = "Name:\tlin-app\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t4242\nPid:\t4242\nPPid:\t1\nVmPeak:\t  123456 kB\nVmRSS:\t   32768 kB\nThreads:\t8\n"
+
+const SAMPLE_UPTIME: String = "123456.78 987654.32\n"
+
+fun ApproxEq(a: F64, b: F64, eps: F64) -> Bool {
+	math.Abs(a - b) <= eps
+}
+
+fun ExpectErrKind(t: ^testing.Test, err: SysInfoError, expected: SysInfoErrorKind) {
+	t.Equal(err.kind.ToString(), expected.ToString())
+}
+
+fun BuildPadded(prefix: String, targetLen: I64, padChar: String) -> String {
+	let sb = StringBuilder.WithCapacity(targetLen)
+	sb.Append(prefix)
+	var rem = targetLen - prefix.Len()
+	for rem > 0 {
+		sb.Append(padChar)
+		rem -= padChar.Len()
+	}
+	sb.Build()
+}
+
+// Keep concurrent --race test first per C19.
+@Test
+fun TestConcurrentRace4Workers(t: ^testing.Test) {
+	let workers: I64 = 4
+	let iters: I64 = 250
+	let handles: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < workers {
+		let h = spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < iters {
+				match ParseLinuxMemInfo(SAMPLE_MEMINFO) {
+					.Ok(m) => {
+						if m.totalBytes != 16384256 * 1024 || m.usedBytes != (16384256 - 10485760) * 1024 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match ParseLinuxLoadAvg(SAMPLE_LOADAVG) {
+					.Ok(l) => {
+						if !ApproxEq(l.0, 0.42, 0.0001) || !ApproxEq(l.2, 0.28, 0.0001) {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match ParseLinuxCpuInfo(SAMPLE_CPUINFO_X86) {
+					.Ok(c) => {
+						if c.logicalCores != 4 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match ParseLinuxProcStatus(SAMPLE_PROC_STATUS) {
+					.Ok(p) => {
+						if p.pid != 4242 || p.threads != 8 || p.rssBytes != 32768 * 1024 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match ParseLinuxUptime(SAMPLE_UPTIME) {
+					.Ok(u) => {
+						if u != 123456 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if i % 25 == 0 {
+					let snap = CollectSnapshot()
+					if snap.host.os.Len() == 0 {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			ok
+		}
+		handles.Push(h)
+		w += 1
+	}
+	for h in handles {
+		t.Assert(h.Join(), "concurrent worker reported mismatch")
+	}
+}
+
+@Test
+fun TestParseLinuxMemInfoFixtures(t: ^testing.Test) {
+	match ParseLinuxMemInfo(SAMPLE_MEMINFO) {
+		.Ok(m) => {
+			t.Equal(m.totalBytes, 16384256 * 1024)
+			t.Equal(m.availableBytes, 10485760 * 1024)
+			t.Equal(m.usedBytes, (16384256 - 10485760) * 1024)
+			t.Equal(m.swapTotalBytes, 4194304 * 1024)
+			t.Equal(m.swapFreeBytes, 3145728 * 1024)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Legacy kernel without MemAvailable + CRLF line endings.
+	match ParseLinuxMemInfo(SAMPLE_MEMINFO_LEGACY) {
+		.Ok(m) => {
+			let expectedAvail = (1048576 + 262144 + 2097152 + 524288) * 1024
+			t.Equal(m.totalBytes, 8388608 * 1024)
+			t.Equal(m.availableBytes, expectedAvail)
+			t.Equal(m.usedBytes, 8388608 * 1024 - expectedAvail)
+			t.Equal(m.swapTotalBytes, 2097152 * 1024)
+			t.Equal(m.swapFreeBytes, 2097152 * 1024)
+		}
+		.Err(e) => t.Fail("unexpected legacy error: " + e.ToString())
+	}
+
+	// MemAvailable larger than MemTotal clamps cleanly so usedBytes >= 0.
+	match ParseLinuxMemInfo("MemTotal: 100 kB\nMemAvailable: 200 kB\nSwapTotal: 10 kB\nSwapFree: 50 kB\n") {
+		.Ok(m) => {
+			t.Equal(m.totalBytes, 102400)
+			t.Equal(m.availableBytes, 102400)
+			t.Equal(m.usedBytes, 0)
+			t.Equal(m.swapFreeBytes, 10240)
+		}
+		.Err(e) => t.Fail("unexpected clamp error: " + e.ToString())
+	}
+
+	// Explicit byte / MB / GB / bare numeric units.
+	match ParseLinuxMemInfo("MemTotal: 4096 B\nMemAvailable: 1024 B\nSwapTotal: 1 MB\nSwapFree: 0\n") {
+		.Ok(m) => {
+			t.Equal(m.totalBytes, 4096)
+			t.Equal(m.availableBytes, 1024)
+			t.Equal(m.usedBytes, 3072)
+			t.Equal(m.swapTotalBytes, 1048576)
+			t.Equal(m.swapFreeBytes, 0)
+		}
+		.Err(e) => t.Fail("unexpected unit error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseLinuxLoadAvgFixtures(t: ^testing.Test) {
+	match ParseLinuxLoadAvg(SAMPLE_LOADAVG) {
+		.Ok(l) => {
+			t.Assert(ApproxEq(l.0, 0.42, 0.0001))
+			t.Assert(ApproxEq(l.1, 0.37, 0.0001))
+			t.Assert(ApproxEq(l.2, 0.28, 0.0001))
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	match ParseLinuxLoadAvg("\r\n  1.50\t2.25 3.75 \r\n") {
+		.Ok(l) => {
+			t.Assert(ApproxEq(l.0, 1.50, 0.0001))
+			t.Assert(ApproxEq(l.1, 2.25, 0.0001))
+			t.Assert(ApproxEq(l.2, 3.75, 0.0001))
+		}
+		.Err(e) => t.Fail("unexpected CRLF loadavg error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseLinuxCpuInfoFixtures(t: ^testing.Test) {
+	match ParseLinuxCpuInfo(SAMPLE_CPUINFO_X86) {
+		.Ok(c) => {
+			t.Equal(c.logicalCores, 4)
+			t.Equal(c.modelName, "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz")
+			t.Assert(ApproxEq(c.loadAvg1m, 0.0, 0.0001))
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	match ParseLinuxCpuInfo(SAMPLE_CPUINFO_ARM) {
+		.Ok(c) => {
+			t.Equal(c.logicalCores, 2)
+			t.Equal(c.modelName, "BCM2711")
+		}
+		.Err(e) => t.Fail("unexpected ARM error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseLinuxProcStatusFixtures(t: ^testing.Test) {
+	match ParseLinuxProcStatus(SAMPLE_PROC_STATUS) {
+		.Ok(p) => {
+			t.Equal(p.pid, 4242)
+			t.Equal(p.name, "lin-app")
+			t.Equal(p.rssBytes, 32768 * 1024)
+			t.Equal(p.threads, 8)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Kernel thread without VmRSS or Threads defaults those to 0.
+	match ParseLinuxProcStatus("Name:\tkthreadd\r\nPid:\t2\r\n") {
+		.Ok(p) => {
+			t.Equal(p.pid, 2)
+			t.Equal(p.name, "kthreadd")
+			t.Equal(p.rssBytes, 0)
+			t.Equal(p.threads, 0)
+		}
+		.Err(e) => t.Fail("unexpected kthread error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseLinuxUptimeFixtures(t: ^testing.Test) {
+	match ParseLinuxUptime(SAMPLE_UPTIME) {
+		.Ok(sec) => t.Equal(sec, 123456)
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	match ParseLinuxUptime("0.00 0.00\n") {
+		.Ok(sec) => t.Equal(sec, 0)
+		.Err(e) => t.Fail("unexpected zero uptime error: " + e.ToString())
+	}
+	match ParseLinuxUptime("  9001\r\n") {
+		.Ok(sec) => t.Equal(sec, 9001)
+		.Err(e) => t.Fail("unexpected integer uptime error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestAdversarialInputs(t: ^testing.Test) {
+	// Empty / whitespace-only inputs.
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("   \r\n\t ")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg(" \n ")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxCpuInfo("")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus("")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("")), .Parse)
+
+	// Embedded NUL byte rejected across all parsers.
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal: 100 kB\0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("0.1 0.2 0.3\0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxCpuInfo("processor: 0\0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus("Pid: 1\0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("10.0 20.0\0")), .Parse)
+
+	// Missing required fields.
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemFree: 1024 kB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxCpuInfo("model name: FakeCPU\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus("Name: orphan\nVmRSS: 10 kB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("0.1 0.2\n")), .Parse)
+
+	// Malformed, negative, overflowing numbers and bad units.
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal: -100 kB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal: +100 kB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal: 99999999999999999999999 kB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal: 9007199254740993 kB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal: 1024 TB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal: abc kB\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo("MemTotal:\n")), .Parse)
+
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("-0.1 0.2 0.3")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("NaN 0.2 0.3")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("inf 0.2 0.3")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("-inf 0.2 0.3")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg("0.1 foo 0.3")), .Parse)
+
+	ExpectErrKind(t, t.AssertErr(ParseLinuxCpuInfo("processor: abc\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxCpuInfo("processor: -1\n")), .Parse)
+	// Capital-P "Processor" must not be counted as a logical core entry.
+	ExpectErrKind(t, t.AssertErr(ParseLinuxCpuInfo("Processor: ARMv8\n")), .Parse)
+
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus("Pid: -1\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus("Pid: 99999999999999999999999\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus("Pid: 1\nThreads: -2\n")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus("Pid: 1\nVmRSS: 9007199254740993 kB\n")), .Parse)
+
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("-5.0 0.0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("1.2.3 0.0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("123. 0.0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime(".5 0.0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("99999999999999999999999.0 0.0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("12e3 0.0")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime("abc 0.0")), .Parse)
+}
+
+@Test
+fun TestSizeBudgetExactBoundaries(t: ^testing.Test) {
+	// MemInfo: exact limit passes, limit + 1 returns .LimitExceeded.
+	let okMem = BuildPadded("MemTotal: 1024 kB\n", MAX_MEMINFO_BYTES, " ")
+	_ = t.AssertOk(ParseLinuxMemInfo(okMem))
+	ExpectErrKind(t, t.AssertErr(ParseLinuxMemInfo(okMem + " ")), .LimitExceeded)
+
+	// LoadAvg: exact limit passes, limit + 1 returns .LimitExceeded.
+	let okLoad = BuildPadded("0.1 0.2 0.3", MAX_LOADAVG_BYTES, " ")
+	_ = t.AssertOk(ParseLinuxLoadAvg(okLoad))
+	ExpectErrKind(t, t.AssertErr(ParseLinuxLoadAvg(okLoad + " ")), .LimitExceeded)
+
+	// CpuInfo: exact limit passes, limit + 1 returns .LimitExceeded.
+	let okCpu = BuildPadded("processor: 0\n", MAX_CPUINFO_BYTES, " ")
+	_ = t.AssertOk(ParseLinuxCpuInfo(okCpu))
+	ExpectErrKind(t, t.AssertErr(ParseLinuxCpuInfo(okCpu + " ")), .LimitExceeded)
+
+	// ProcStatus: exact limit passes, limit + 1 returns .LimitExceeded.
+	let okStatus = BuildPadded("Pid: 1\n", MAX_PROC_STATUS_BYTES, " ")
+	_ = t.AssertOk(ParseLinuxProcStatus(okStatus))
+	ExpectErrKind(t, t.AssertErr(ParseLinuxProcStatus(okStatus + " ")), .LimitExceeded)
+
+	// Uptime: exact limit passes, limit + 1 returns .LimitExceeded.
+	let okUptime = BuildPadded("42.5 10.0", MAX_UPTIME_BYTES, " ")
+	t.Equal(t.AssertOk(ParseLinuxUptime(okUptime)), 42)
+	ExpectErrKind(t, t.AssertErr(ParseLinuxUptime(okUptime + " ")), .LimitExceeded)
+}
+
+@Test
+fun TestProvidersAndNativeSnapshot(t: ^testing.Test) {
+	let expected = SystemSnapshot{
+		host: HostInfo{
+			os: "linux"
+			arch: "x86_64"
+			hostname: "node-01"
+			uptimeSec: 3600
+		}
+		cpu: CpuInfo{
+			logicalCores: 8
+			modelName: "MockCPU"
+			loadAvg1m: 0.5
+			loadAvg5m: 0.4
+			loadAvg15m: 0.3
+		}
+		memory: MemoryInfo{
+			totalBytes: 8192
+			availableBytes: 4096
+			usedBytes: 4096
+			swapTotalBytes: 1024
+			swapFreeBytes: 512
+		}
+		process: ProcessInfo{
+			pid: 100
+			name: "svc"
+			rssBytes: 2048
+			threads: 4
+		}
+	}
+	let mock = MockSysInfoProvider.New(expected)
+	let viaDyn: dyn SysInfoProvider = mock
+	let got = viaDyn.Collect()
+	t.Equal(got.host.os, "linux")
+	t.Equal(got.host.arch, "x86_64")
+	t.Equal(got.host.hostname, "node-01")
+	t.Equal(got.host.uptimeSec, 3600)
+	t.Equal(got.cpu.logicalCores, 8)
+	t.Equal(got.cpu.modelName, "MockCPU")
+	t.Equal(got.memory.usedBytes, 4096)
+	t.Equal(got.process.pid, 100)
+	t.Equal(got.process.threads, 4)
+
+	// Native provider returns honest host identity with non-negative counters.
+	let native = NativeSysInfoProvider.New()
+	let nativeDyn: dyn SysInfoProvider = native
+	let snap = nativeDyn.Collect()
+	t.Equal(snap.host.os, os.HostOs())
+	t.Equal(snap.host.arch, os.HostArch())
+	t.Assert(snap.host.uptimeSec >= 0)
+	t.Assert(snap.cpu.logicalCores >= 0)
+	t.Assert(snap.memory.totalBytes >= 0)
+	t.Assert(snap.memory.usedBytes >= 0)
+	t.Assert(snap.process.pid >= 0)
+
+	let direct = CollectSnapshot()
+	t.Equal(direct.host.os, os.HostOs())
+	t.Equal(direct.host.arch, os.HostArch())
+
+	// On non-Linux, unavailable counters must stay honestly zeroed.
+	if BuildTarget.OS != .Linux {
+		t.Equal(snap.host.uptimeSec, 0)
+		t.Equal(snap.cpu.logicalCores, 0)
+		t.Equal(snap.memory.totalBytes, 0)
+		t.Equal(snap.memory.availableBytes, 0)
+		t.Equal(snap.memory.usedBytes, 0)
+		t.Equal(snap.process.pid, 0)
+		t.Equal(snap.process.rssBytes, 0)
+		t.Equal(snap.process.threads, 0)
+	}
+}
+
+@Test
+fun TestErrorFormatting(t: ^testing.Test) {
+	t.Equal(SysInfoError.New(.Unsupported, "nope").ToString(), "unsupported: nope")
+	t.Equal(SysInfoError.New(.Parse, "bad").ToString(), "parse: bad")
+	t.Equal(SysInfoError.New(.LimitExceeded, "big").ToString(), "limit_exceeded: big")
+	t.Equal(SysInfoError.New(.Io, "disk").ToString(), "io: disk")
+}
+
+@Test
+fun TestReadFileBounded(t: ^testing.Test) {
+	// Unique subdirectory inside t.TempDir() per #ISSUE-076.
+	let base = t.TempDir()
+	let dirPath = path.Path.New(base).Join("sysinfo-bounded-test")
+	let dir = dirPath.ToString()
+	t.AssertOk(fs.EnsureDir(dir))
+	defer {
+		_ = fs.RemoveAll(dir)
+	}
+
+	let filePath = dirPath.Join("sample.txt").ToString()
+	t.AssertOk(fs.WriteText(filePath, "12345"))
+	t.Equal(t.AssertOk(ReadFileBounded(filePath, 5)), "12345")
+	ExpectErrKind(t, t.AssertErr(ReadFileBounded(filePath, 4)), .LimitExceeded)
+	ExpectErrKind(t, t.AssertErr(ReadFileBounded(dirPath.Join("missing.txt").ToString(), 64)), .Io)
+}
+
+@Test
+fun TestStressParseInvariants(t: ^testing.Test) {
+	var i: I64 = 0
+	var coreSum: I64 = 0
+	var memSum: I64 = 0
+	for i < 2000 {
+		match ParseLinuxMemInfo(SAMPLE_MEMINFO) {
+			.Ok(m) => {
+				memSum += m.usedBytes
+			}
+			.Err(e) => t.Fail("meminfo stress error: " + e.ToString())
+		}
+		match ParseLinuxCpuInfo(SAMPLE_CPUINFO_X86) {
+			.Ok(c) => {
+				coreSum += c.logicalCores
+			}
+			.Err(e) => t.Fail("cpuinfo stress error: " + e.ToString())
+		}
+		i += 1
+	}
+	t.Equal(coreSum, 8000)
+	t.Equal(memSum, 2000 * (16384256 - 10485760) * 1024)
+}
