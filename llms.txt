@@ -1,0 +1,48 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_FS`]
+Error types and input size budgets for `sysinfo`.
+- `pub const MAX_MEMINFO_BYTES: I64` — Maximum accepted byte length for `/proc/meminfo` input.
+- `pub const MAX_LOADAVG_BYTES: I64` — Maximum accepted byte length for `/proc/loadavg` input.
+- `pub const MAX_CPUINFO_BYTES: I64` — Maximum accepted byte length for `/proc/cpuinfo` input.
+- `pub const MAX_PROC_STATUS_BYTES: I64` — Maximum accepted byte length for `/proc/self/status` input.
+- `pub const MAX_UPTIME_BYTES: I64` — Maximum accepted byte length for `/proc/uptime` input.
+- `pub const MAX_HOSTNAME_BYTES: I64` — Maximum accepted byte length for `/proc/sys/kernel/hostname` input.
+- `pub enum SysInfoErrorKind { Unsupported Parse LimitExceeded Io }` — Categorized error kind returned by `sysinfo` parsers and bounded readers.
+- `pub fun SysInfoErrorKind.ToString(self) -> String` — Formats this error kind as a stable lowercase identifier.
+- `pub struct SysInfoError { pub kind: SysInfoErrorKind pub message: String }` — Structured error returned by `sysinfo` operations.
+- `pub fun SysInfoError.New(kind: SysInfoErrorKind, message: String) -> SysInfoError` — Constructs a new `SysInfoError`.
+- `pub fun SysInfoError.ToString(self) -> String` — Formats this error with its kind prefix and message.
+- `pub fun ParseLinuxMemInfo(text: String) -> Result[MemoryInfo,SysInfoError]` — Parses Linux `/proc/meminfo` text into `MemoryInfo`.
+- `pub fun ParseLinuxLoadAvg(text: String) -> Result[AnonPos(F64,F64,F64),SysInfoError]` — Parses Linux `/proc/loadavg` text into `(load1m, load5m, load15m)`.
+- `pub fun ParseLinuxCpuInfo(text: String) -> Result[CpuInfo,SysInfoError]` — Parses Linux `/proc/cpuinfo` text into `CpuInfo` (load averages default to `0.0`).
+- `pub fun ParseLinuxProcStatus(text: String) -> Result[ProcessInfo,SysInfoError]` — Parses Linux `/proc/<pid>/status` text into `ProcessInfo`.
+- `pub fun ParseLinuxUptime(text: String) -> Result[I64,SysInfoError]` — Parses Linux `/proc/uptime` text and returns whole uptime seconds.
+- `pub struct NativeSysInfoProvider {}` — Native system information provider backed by Linux `/proc` or honest host fallbacks.
+- `pub fun NativeSysInfoProvider.New() -> NativeSysInfoProvider` — Creates a new `NativeSysInfoProvider`.
+- `pub fun NativeSysInfoProvider.Collect(self) -> SystemSnapshot` — Collects a snapshot from the current host without spawning external processes.
+- `pub fun CollectSnapshot() -> SystemSnapshot` — Collects a point-in-time `SystemSnapshot` from the current host.
+- `pub struct HostInfo { pub os: String pub arch: String pub hostname: String pub uptimeSec: I64 }` — Basic host identity and uptime metrics.
+- `pub struct MemoryInfo { pub totalBytes: I64 pub availableBytes: I64 pub usedBytes: I64 pub swapTotalBytes: I64 pub swapFreeBytes: I64 }` — System memory and swap counters in bytes.
+- `pub struct CpuInfo { pub logicalCores: I64 pub modelName: String pub loadAvg1m: F64 pub loadAvg5m: F64 pub loadAvg15m: F64 }` — Logical CPU count, model name, and 1/5/15 minute load averages.
+- `pub struct ProcessInfo { pub pid: I64 pub name: String pub rssBytes: I64 pub threads: I64 }` — Current process identity, resident memory, and thread count.
+- `pub struct SystemSnapshot { pub host: HostInfo pub cpu: CpuInfo pub memory: MemoryInfo pub process: ProcessInfo }` — Complete point-in-time system snapshot.
+- `pub fun SystemSnapshot.Empty() -> SystemSnapshot` — Returns a zeroed snapshot with empty strings and `0` counters.
+- `pub trait SysInfoProvider { fun Collect(self) -> SystemSnapshot }` — Provider abstraction for collecting a `SystemSnapshot`.
+- `pub struct MockSysInfoProvider { pub snapshot: SystemSnapshot }` — Deterministic provider returning a preconfigured snapshot for testing.
+- `pub fun MockSysInfoProvider.New(snapshot: SystemSnapshot) -> MockSysInfoProvider` — Creates a `MockSysInfoProvider` that always returns `snapshot`.
+- `pub fun MockSysInfoProvider.Collect(self) -> SystemSnapshot` — Returns the configured snapshot verbatim.
+

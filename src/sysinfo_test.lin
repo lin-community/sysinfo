@@ -419,7 +419,6 @@ fun TestErrorFormatting(t: ^testing.Test) {
 
 @Test
 fun TestReadFileBounded(t: ^testing.Test) {
-	// Unique subdirectory inside t.TempDir() per #ISSUE-076.
 	let base = t.TempDir()
 	let dirPath = path.Path.New(base).Join("sysinfo-bounded-test")
 	let dir = dirPath.ToString()
