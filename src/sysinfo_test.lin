@@ -7,17 +7,68 @@ import std.path
 import std.strings
 import std.testing
 
-const SAMPLE_MEMINFO: String = "MemTotal:       16384256 kB\nMemFree:         2048128 kB\nMemAvailable:   10485760 kB\nBuffers:          512000 kB\nCached:          4096000 kB\nSwapCached:            0 kB\nActive:          6123456 kB\nSReclaimable:     256000 kB\nSwapTotal:       4194304 kB\nSwapFree:        3145728 kB\n"
+const SAMPLE_MEMINFO: String = """
+	MemTotal:       16384256 kB
+	MemFree:         2048128 kB
+	MemAvailable:   10485760 kB
+	Buffers:          512000 kB
+	Cached:          4096000 kB
+	SwapCached:            0 kB
+	Active:          6123456 kB
+	SReclaimable:     256000 kB
+	SwapTotal:       4194304 kB
+	SwapFree:        3145728 kB
+
+	"""
 
 const SAMPLE_MEMINFO_LEGACY: String = "MemTotal:       8388608 kB\r\nMemFree:        1048576 kB\r\nBuffers:         262144 kB\r\nCached:         2097152 kB\r\nSReclaimable:    524288 kB\r\nSwapTotal:      2097152 kB\r\nSwapFree:       2097152 kB\r\n"
 
 const SAMPLE_LOADAVG: String = "0.42 0.37 0.28 2/412 12345\n"
 
-const SAMPLE_CPUINFO_X86: String = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\ncpu MHz\t\t: 2900.000\n\nprocessor\t: 1\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\n\nprocessor\t: 2\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\n\nprocessor\t: 3\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz\n"
+const SAMPLE_CPUINFO_X86: String = """
+	processor	: 0
+	vendor_id	: GenuineIntel
+	model name	: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
+	cpu MHz		: 2900.000
 
-const SAMPLE_CPUINFO_ARM: String = "processor\t: 0\nBogoMIPS\t: 48.00\nCPU architecture: 8\n\nprocessor\t: 1\nBogoMIPS\t: 48.00\nHardware\t: BCM2711\nModel\t\t: Raspberry Pi 4 Model B Rev 1.4\n"
+	processor	: 1
+	vendor_id	: GenuineIntel
+	model name	: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
 
-const SAMPLE_PROC_STATUS: String = "Name:\tlin-app\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t4242\nPid:\t4242\nPPid:\t1\nVmPeak:\t  123456 kB\nVmRSS:\t   32768 kB\nThreads:\t8\n"
+	processor	: 2
+	vendor_id	: GenuineIntel
+	model name	: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
+
+	processor	: 3
+	vendor_id	: GenuineIntel
+	model name	: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
+
+	"""
+
+const SAMPLE_CPUINFO_ARM: String = """
+	processor	: 0
+	BogoMIPS	: 48.00
+	CPU architecture: 8
+
+	processor	: 1
+	BogoMIPS	: 48.00
+	Hardware	: BCM2711
+	Model		: Raspberry Pi 4 Model B Rev 1.4
+
+	"""
+
+const SAMPLE_PROC_STATUS: String = """
+	Name:	lin-app
+	Umask:	0022
+	State:	S (sleeping)
+	Tgid:	4242
+	Pid:	4242
+	PPid:	1
+	VmPeak:	  123456 kB
+	VmRSS:	   32768 kB
+	Threads:	8
+
+	"""
 
 const SAMPLE_UPTIME: String = "123456.78 987654.32\n"
 
@@ -147,7 +198,13 @@ fun TestParseLinuxMemInfoFixtures(t: ^testing.Test) {
 	}
 
 	// MemAvailable larger than MemTotal clamps cleanly so usedBytes >= 0.
-	match ParseLinuxMemInfo("MemTotal: 100 kB\nMemAvailable: 200 kB\nSwapTotal: 10 kB\nSwapFree: 50 kB\n") {
+	match ParseLinuxMemInfo("""
+		MemTotal: 100 kB
+		MemAvailable: 200 kB
+		SwapTotal: 10 kB
+		SwapFree: 50 kB
+
+		""") {
 		.Ok(m) => {
 			t.Equal(m.totalBytes, 102400)
 			t.Equal(m.availableBytes, 102400)
@@ -158,7 +215,13 @@ fun TestParseLinuxMemInfoFixtures(t: ^testing.Test) {
 	}
 
 	// Explicit byte / MB / GB / bare numeric units.
-	match ParseLinuxMemInfo("MemTotal: 4096 B\nMemAvailable: 1024 B\nSwapTotal: 1 MB\nSwapFree: 0\n") {
+	match ParseLinuxMemInfo("""
+		MemTotal: 4096 B
+		MemAvailable: 1024 B
+		SwapTotal: 1 MB
+		SwapFree: 0
+
+		""") {
 		.Ok(m) => {
 			t.Equal(m.totalBytes, 4096)
 			t.Equal(m.availableBytes, 1024)

@@ -20,33 +20,45 @@ fun ReadFileBounded(path: String, maxBytes: I64) -> String ! SysInfoError {
 	for true {
 		let remaining = maxBytes - total + 1
 		let chunk = if remaining > 8192 { 8192 } else { remaining }
-		if chunk <= 0 { break }
+		if chunk <= 0 {
+			break
+		}
 		match f.Read(buf, chunk) {
 			.Ok(n) => {
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				total += n
 				if total > maxBytes {
 					return .Err(SysInfoError.New(.LimitExceeded, path + " exceeds limit of " + maxBytes.ToString() + " bytes"))
 				}
 			}
 			.Err(e) => {
-				if e.kind == .Interrupted { continue }
+				if e.kind == .Interrupted {
+					continue
+				}
 				return .Err(SysInfoError.New(.Io, "failed to read " + path + ": " + e.ToString()))
 			}
 		}
 	}
-	if buf.IsEmpty() { return .Ok("") }
+	if buf.IsEmpty() {
+		return .Ok("")
+	}
 	.Ok(String.FromBytes(buf.AsSlice()))
 }
 
 fun EnvHostnameFallback() -> String {
 	if let .Some(h) = os.LookupEnv("HOSTNAME") {
 		let t = h.Trim()
-		if t.Len() > 0 { return t }
+		if t.Len() > 0 {
+			return t
+		}
 	}
 	if let .Some(c) = os.LookupEnv("COMPUTERNAME") {
 		let t = c.Trim()
-		if t.Len() > 0 { return t }
+		if t.Len() > 0 {
+			return t
+		}
 	}
 	""
 }
@@ -62,7 +74,11 @@ fun CollectNativeSnapshot() -> SystemSnapshot {
 		match ReadFileBounded("/proc/sys/kernel/hostname", MAX_HOSTNAME_BYTES) {
 			.Ok(raw) => {
 				let trimmed = raw.Trim()
-				snap.host.hostname = if trimmed.Len() > 0 { trimmed } else { EnvHostnameFallback() }
+				snap.host.hostname = if trimmed.Len() > 0 {
+					trimmed
+				} else {
+					EnvHostnameFallback()
+				}
 			}
 			.Err(_) => {
 				snap.host.hostname = EnvHostnameFallback()

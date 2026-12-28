@@ -47,7 +47,9 @@ fun NextToken(text: String, start: I64, end: I64) -> struct(I64, I64, I64) {
 fun FindColon(text: String, start: I64, end: I64) -> ?I64 {
 	var i = start
 	for i < end {
-		if text.ByteAt(i) == b':' { return .Some(i) }
+		if text.ByteAt(i) == b':' {
+			return .Some(i)
+		}
 		i += 1
 	}
 	.None
@@ -56,7 +58,9 @@ fun FindColon(text: String, start: I64, end: I64) -> ?I64 {
 fun FindNewline(text: String, start: I64, n: I64) -> I64 {
 	var i = start
 	for i < n {
-		if text.ByteAt(i) == b'\n' { return i }
+		if text.ByteAt(i) == b'\n' {
+			return i
+		}
 		i += 1
 	}
 	n
@@ -166,7 +170,9 @@ pub fun ParseLinuxMemInfo(text: String) -> MemoryInfo ! SysInfoError {
 		}
 		let bounds = TrimLineBounds(text, pos, lineEnd)
 		pos = nl + 1
-		if bounds.0 >= bounds.1 { continue }
+		if bounds.0 >= bounds.1 {
+			continue
+		}
 		let colon = match FindColon(text, bounds.0, bounds.1) {
 			.Some(idx) => idx
 			.None => continue
@@ -205,8 +211,16 @@ pub fun ParseLinuxMemInfo(text: String) -> MemoryInfo ! SysInfoError {
 	} else if availableBytes > totalBytes {
 		availableBytes = totalBytes
 	}
-	let usedBytes = if totalBytes >= availableBytes { totalBytes - availableBytes } else { 0 }
-	let clampedSwapFree = if swapFree > swapTotal { swapTotal } else { swapFree }
+	let usedBytes = if totalBytes >= availableBytes {
+		totalBytes - availableBytes
+	} else {
+		0
+	}
+	let clampedSwapFree = if swapFree > swapTotal {
+		swapTotal
+	} else {
+		swapFree
+	}
 	.Ok(MemoryInfo{
 		totalBytes: totalBytes
 		availableBytes: availableBytes
@@ -239,7 +253,9 @@ pub fun ParseLinuxLoadAvg(text: String) -> struct(F64, F64, F64) ! SysInfoError 
 			break
 		}
 	}
-	if !found { return .Err(SysInfoError.New(.Parse, "loadavg is empty")) }
+	if !found {
+		return .Err(SysInfoError.New(.Parse, "loadavg is empty"))
+	}
 
 	let t1 = NextToken(text, lineStart, lineEnd)
 	if t1.0 >= t1.1 {
@@ -277,7 +293,9 @@ pub fun ParseLinuxCpuInfo(text: String) -> CpuInfo ! SysInfoError {
 		}
 		let bounds = TrimLineBounds(text, pos, lineEnd)
 		pos = nl + 1
-		if bounds.0 >= bounds.1 { continue }
+		if bounds.0 >= bounds.1 {
+			continue
+		}
 		let colon = match FindColon(text, bounds.0, bounds.1) {
 			.Some(idx) => idx
 			.None => continue
@@ -302,7 +320,11 @@ pub fun ParseLinuxCpuInfo(text: String) -> CpuInfo ! SysInfoError {
 	if cores <= 0 {
 		return .Err(SysInfoError.New(.Parse, "cpuinfo missing processor entries"))
 	}
-	let chosenModel = if modelName.Len() > 0 { modelName } else { fallbackModel }
+	let chosenModel = if modelName.Len() > 0 {
+		modelName
+	} else {
+		fallbackModel
+	}
 	.Ok(CpuInfo{
 		logicalCores: cores
 		modelName: chosenModel
@@ -331,7 +353,9 @@ pub fun ParseLinuxProcStatus(text: String) -> ProcessInfo ! SysInfoError {
 		}
 		let bounds = TrimLineBounds(text, pos, lineEnd)
 		pos = nl + 1
-		if bounds.0 >= bounds.1 { continue }
+		if bounds.0 >= bounds.1 {
+			continue
+		}
 		let colon = match FindColon(text, bounds.0, bounds.1) {
 			.Some(idx) => idx
 			.None => continue
@@ -355,7 +379,9 @@ pub fun ParseLinuxProcStatus(text: String) -> ProcessInfo ! SysInfoError {
 		}
 	}
 
-	if !hasPid { return .Err(SysInfoError.New(.Parse, "proc status missing Pid")) }
+	if !hasPid {
+		return .Err(SysInfoError.New(.Parse, "proc status missing Pid"))
+	}
 	.Ok(ProcessInfo{
 		pid: pid
 		name: name
@@ -369,7 +395,9 @@ pub fun ParseLinuxUptime(text: String) -> I64 ! SysInfoError {
 	try ValidateInput(text, MAX_UPTIME_BYTES, "uptime")
 	let n = text.Len()
 	let b = TrimLineBounds(text, 0, n)
-	if b.0 >= b.1 { return .Err(SysInfoError.New(.Parse, "uptime is empty")) }
+	if b.0 >= b.1 {
+		return .Err(SysInfoError.New(.Parse, "uptime is empty"))
+	}
 	let tok = NextToken(text, b.0, b.1)
 	if tok.0 >= tok.1 {
 		return .Err(SysInfoError.New(.Parse, "uptime missing seconds value"))
