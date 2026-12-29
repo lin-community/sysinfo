@@ -61,8 +61,24 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bunsafe\b|std\.process|\buname\b|\bsysctl\b|\bwmic\b|\bcurl\b|\bstty\b' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin'; then
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bunsafe\b|\buname\b|\bwmic\b|\bcurl\b|\bstty\b' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin'; then
             echo "non-test source violates pure-Lin boundary"
+            exit 1
+          fi
+          if grep -rnE 'std\.process|Command\.New' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin' --exclude='provider_fs.lin'; then
+            echo "unexpected subprocess usage outside audited src/provider_fs.lin"
+            exit 1
+          fi
+          if grep -rnE '(/bin/(sh|bash|zsh|dash|ksh)|"(sh|bash|zsh|dash|ksh|cmd|cmd\.exe|pwsh|pwsh\.exe)"|\bcmd\.exe\b|pwsh\.exe|"-c"|"/c")' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin'; then
+            echo "shell invocation or shell interpolation is disallowed in non-test source"
+            exit 1
+          fi
+          if grep -rnE 'Command\.New\(' src/provider_fs.lin | grep -vE 'proc\.Command\.New\(program\)'; then
+            echo "src/provider_fs.lin may only construct commands via RunArgvCapture"
+            exit 1
+          fi
+          if grep -rnE 'RunArgvCapture\(' src/provider_fs.lin | grep -vE 'fun RunArgvCapture\(|RunArgvCapture\("(/usr/sbin/sysctl|/usr/bin/vm_stat|/bin/ps|powershell\.exe)",'; then
+            echo "src/provider_fs.lin may only invoke audited argv-only executables"
             exit 1
           fi
           if grep -rnE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github; then
