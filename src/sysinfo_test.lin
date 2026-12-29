@@ -459,17 +459,94 @@ fun TestProvidersAndNativeSnapshot(t: ^testing.Test) {
 	t.Equal(direct.host.os, os.HostOs())
 	t.Equal(direct.host.arch, os.HostArch())
 
-	// On non-Linux, unavailable counters must stay honestly zeroed.
-	if BuildTarget.OS != .Linux {
-		t.Equal(snap.host.uptimeSec, 0)
-		t.Equal(snap.cpu.logicalCores, 0)
-		t.Equal(snap.memory.totalBytes, 0)
-		t.Equal(snap.memory.availableBytes, 0)
-		t.Equal(snap.memory.usedBytes, 0)
-		t.Equal(snap.process.pid, 0)
-		t.Equal(snap.process.rssBytes, 0)
-		t.Equal(snap.process.threads, 0)
+	// Verify REAL live metrics on macOS and Linux (no hardcoded zero stubs!).
+	if BuildTarget.OS == .MacOS {
+		t.Assert(snap.host.hostname.Len() > 0)
+		t.Assert(snap.host.uptimeSec > 0)
+		t.Assert(snap.host.processCount > 0)
+		t.Assert(snap.cpu.logicalCores > 0)
+		t.Assert(snap.cpu.modelName.Len() > 0)
+		t.Assert(snap.memory.totalBytes > 0)
+		t.Assert(snap.memory.availableBytes > 0)
+		t.Assert(snap.memory.usedBytes > 0)
+		t.Assert(snap.process.pid > 0)
+		t.Assert(snap.process.rssBytes > 0)
+		t.Assert(snap.process.threads > 0)
 	}
+}
+
+@Test
+fun TestMacosAndWindowsParsers(t: ^testing.Test) {
+	let sampleSysctl = """
+		my-mac.local
+		12
+		Apple M4 Max
+		34359738368
+		{ 2.50 3.25 4.10 }
+		{ sec = 1700000000, usec = 123456 } Tue Nov 14 2023
+		total = 4096.00M  used = 1024.00M  free = 3072.00M  (encrypted)
+
+		"""
+	let sc = t.AssertOk(ParseMacosSysctlBatch(sampleSysctl))
+	t.Equal(sc.hostname, "my-mac.local")
+	t.Equal(sc.logicalCores, 12)
+	t.Equal(sc.modelName, "Apple M4 Max")
+	t.Equal(sc.totalBytes, 34359738368)
+	t.Assert(sc.loadAvg1m > 2.49 && sc.loadAvg1m < 2.51)
+	t.Assert(sc.loadAvg15m > 4.09 && sc.loadAvg15m < 4.11)
+	t.Equal(sc.bootTimeSec, 1700000000)
+	t.Equal(sc.swapTotalBytes, 4096 * 1048576)
+	t.Equal(sc.swapFreeBytes, 3072 * 1048576)
+
+	let sampleVm = """
+		Mach Virtual Memory Statistics: (page size of 16384 bytes)
+		Pages free: 1000.
+		Pages active: 2000.
+		Pages inactive: 3000.
+		Pages speculative: 500.
+		Pages wired down: 1500.
+		Pages purgeable: 500.
+
+		"""
+	let vm = t.AssertOk(ParseMacosVmStat(sampleVm, 34359738368))
+	t.Equal(vm.pageSize, 16384)
+	t.Equal(vm.availableBytes, 5000 * 16384)
+	t.Equal(vm.usedBytes, 34359738368 - 5000 * 16384)
+
+	let samplePs = """
+		  1   0   2048 /sbin/launchd
+		420   1  16384 /usr/local/bin/demo
+		421 420   1024 /bin/ps
+
+		"""
+	let ps = t.AssertOk(ParseMacosPsTable(samplePs, 421))
+	t.Equal(ps.processCount, 3)
+	t.Equal(ps.selfProcess.pid, 420)
+	t.Equal(ps.selfProcess.rssBytes, 16384 * 1024)
+	t.Equal(ps.selfProcess.name, "demo")
+
+	let sampleWin = """
+		hostname=WIN-BOX
+		cores=16
+		model=AMD Ryzen 9
+		total_bytes=17179869184
+		free_bytes=8589934592
+		uptime_sec=7200
+		proc_count=142
+
+		"""
+	let win = t.AssertOk(ParseWindowsCimKeyValues(sampleWin))
+	t.Equal(win.host.hostname, "WIN-BOX")
+	t.Equal(win.host.uptimeSec, 7200)
+	t.Equal(win.host.processCount, 142)
+	t.Equal(win.cpu.logicalCores, 16)
+	t.Equal(win.cpu.modelName, "AMD Ryzen 9")
+	t.Equal(win.memory.usedBytes, 8589934592)
+
+	// Malformed inputs fail cleanly
+	ExpectErrKind(t, t.AssertErr(ParseMacosSysctlBatch("short")), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseMacosVmStat("garbage", 0)), .Parse)
+	ExpectErrKind(t, t.AssertErr(ParseWindowsCimKeyValues("no_equals_here")), .Parse)
 }
 
 @Test

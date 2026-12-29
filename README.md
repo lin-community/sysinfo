@@ -1,12 +1,15 @@
 # sysinfo
 
-Zero-dependency, 100% pure-Lin system information library for [Lin](https://github.com/linlang-dev/lin) (`>=0.20.0`).
+Zero-dependency, 100% pure-Lin cross-platform system information library for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0`).
 
 Provides:
 
-- **Pure Sans-IO Linux `/proc` parsers** (`ParseLinuxMemInfo`, `ParseLinuxLoadAvg`, `ParseLinuxCpuInfo`, `ParseLinuxProcStatus`, `ParseLinuxUptime`) usable and testable on every target including `wasm32` and `js`.
-- **Bounded `/proc` reader** on Linux with strict byte-size caps, embedded-NUL rejection, CRLF/LF tolerance, and checked integer/unit arithmetic (no silent overflow).
-- **Honest zero-subprocess fallbacks** on macOS and Windows using `std.os.HostOs()`, `std.os.HostArch()`, and `std.os.LookupEnv("HOSTNAME" | "COMPUTERNAME")`. Unavailable counters stay `0` — zero FFI, zero `unsafe`, zero external shell commands.
+- **Pure Sans-IO OS parsers** (`ParseLinuxMemInfo`, `ParseLinuxLoadAvg`, `ParseLinuxCpuInfo`, `ParseLinuxProcStatus`, `ParseLinuxUptime`, `ParseMacosSysctlBatch`, `ParseMacosVmStat`, `ParseMacosPsTable`, `ParseMacosLoadAvg`, `ParseMacosBootTimeSec`, `ParseMacosSwapUsage`, `ParseWindowsCimKeyValues`) usable and testable on every target including `wasm32` and `js`.
+- **Real cross-platform native collection** with zero `unsafe`, zero FFI, and zero shell invocation:
+  - **Linux**: bounded `/proc` reads (`/proc/meminfo`, `/proc/loadavg`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/self/status`, numeric `/proc/<pid>` process count).
+  - **macOS**: direct argv-only queries to `/usr/sbin/sysctl`, `/usr/bin/vm_stat`, and `/bin/ps` for real hostname, CPU cores/model, load averages, uptime, RAM/swap usage, process count, and current process PID/RSS/threads.
+  - **Windows**: direct argv-only PowerShell CIM (`Get-CimInstance`) query with clean partial fallback when unavailable.
+- **Bounded parsing & strict validation**: strict byte-size caps, embedded-NUL rejection, CRLF/LF tolerance, and checked integer/unit arithmetic (no silent overflow).
 - **Provider abstraction** (`SysInfoProvider`, `NativeSysInfoProvider`, `MockSysInfoProvider`) for clean dependency injection and deterministic testing.
 
 ## Quick Start
@@ -52,15 +55,15 @@ let uptimeSec = try sysinfo.ParseLinuxUptime("12345.67 98765.43\n")
 
 - **Errors**: `SysInfoErrorKind` (`Unsupported`, `Parse`, `LimitExceeded`, `Io`), `SysInfoError`
 - **Snapshots**: `HostInfo`, `MemoryInfo`, `CpuInfo`, `ProcessInfo`, `SystemSnapshot`
-- **Parsers**: `ParseLinuxMemInfo`, `ParseLinuxLoadAvg`, `ParseLinuxCpuInfo`, `ParseLinuxProcStatus`, `ParseLinuxUptime`
+- **Parsers**: `ParseLinuxMemInfo`, `ParseLinuxLoadAvg`, `ParseLinuxCpuInfo`, `ParseLinuxProcStatus`, `ParseLinuxUptime`, `ParseMacosSysctlBatch`, `ParseMacosVmStat`, `ParseMacosPsTable`, `ParseMacosLoadAvg`, `ParseMacosBootTimeSec`, `ParseMacosSwapUsage`, `ParseWindowsCimKeyValues`
 - **Providers**: `SysInfoProvider`, `NativeSysInfoProvider`, `MockSysInfoProvider`, `CollectSnapshot()`
-- **Budgets**: `MAX_MEMINFO_BYTES` (`262144`), `MAX_LOADAVG_BYTES` (`4096`), `MAX_CPUINFO_BYTES` (`1048576`), `MAX_PROC_STATUS_BYTES` (`262144`), `MAX_UPTIME_BYTES` (`4096`), `MAX_HOSTNAME_BYTES` (`1024`)
+- **Budgets**: `MAX_MEMINFO_BYTES` (`262144`), `MAX_LOADAVG_BYTES` (`4096`), `MAX_CPUINFO_BYTES` (`1048576`), `MAX_PROC_STATUS_BYTES` (`262144`), `MAX_UPTIME_BYTES` (`4096`), `MAX_HOSTNAME_BYTES` (`1024`), `MAX_MACOS_CMD_BYTES` (`2097152`)
 
 ## Known Limitations
 
-- **macOS / Windows**: `std.os` in Lin `0.20.2` does not expose native hostname, PID, memory, CPU, or uptime syscalls. To remain 100% pure-Lin with zero subprocesses, `CollectSnapshot()` populates `host.os`, `host.arch`, and `host.hostname` (from `HOSTNAME` / `COMPUTERNAME` environment variables when set) and leaves unavailable numeric counters honestly at `0` / `0.0`.
-- **Linux `/proc` limits**: Files larger than the configured `MAX_*_BYTES` constants return `.LimitExceeded`; during `CollectSnapshot()`, individual failing `/proc` sections fall back to zeroed fields while retaining other readable sections.
-- **No-FS / No-Process targets (`wasm32`, `js`, bare)**: `CollectSnapshot()` returns `SystemSnapshot.Empty()`, while all `ParseLinux*` Sans-IO functions remain fully available.
+- **Partial fallback semantics**: On Linux (`/proc`), macOS (`/usr/sbin/sysctl`, `/usr/bin/vm_stat`, `/bin/ps`), and Windows (`powershell.exe` CIM), individual failing collectors leave only their fields at `0` / `0.0` while preserving other collected metrics. All subprocess invocations use fixed argv arrays with no shell interpolation.
+- **Input size limits**: Payloads larger than the configured `MAX_*_BYTES` constants return `.LimitExceeded`.
+- **No-FS / No-Process / No-Threads targets (`wasm32`, `js`, bare)**: `CollectSnapshot()` returns `SystemSnapshot.Empty()`, while all `ParseLinux*`, `ParseMacos*`, and `ParseWindows*` Sans-IO functions remain fully available.
 
 ## Performance Baselines
 

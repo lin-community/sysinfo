@@ -1,12 +1,15 @@
 # sysinfo
 
-面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.20.0`）的零依赖、100% 纯 Lin 跨平台系统信息采集库。
+面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0`）的零依赖、100% 纯 Lin 跨平台系统信息采集库。
 
 核心特性：
 
-- **纯 Sans-IO Linux `/proc` 解析核**：提供 `ParseLinuxMemInfo`、`ParseLinuxLoadAvg`、`ParseLinuxCpuInfo`、`ParseLinuxProcStatus`、`ParseLinuxUptime`，在所有构建目标（含 `wasm32` / `js`）上均可直接调用与单测。
-- **有界读取与严格校验**：Linux `/proc` 读取强制执行字节上限，拒绝嵌入 `\0`、负值与整数/单位换算溢出，兼容 `\r\n` 与 `\n` 行尾。
-- **零子进程诚实降级**：macOS / Windows 上仅使用 `std.os.HostOs()`、`std.os.HostArch()` 与 `std.os.LookupEnv("HOSTNAME" | "COMPUTERNAME")` 构造快照，不可用指标诚实置 `0`；零 FFI、零 `unsafe`、绝不调用外部 shell 命令。
+- **纯 Sans-IO 跨平台解析核**：提供 `ParseLinux*`、`ParseMacos*`（`sysctl`/`vm_stat`/`ps`）与 `ParseWindowsCimKeyValues`，在所有构建目标（含 `wasm32` / `js`）上均可直接调用与单测。
+- **真实跨平台主机采集（零 `unsafe`、零 FFI、零 shell 拼接）**：
+  - **Linux**：有界读取 `/proc`（`meminfo`、`loadavg`、`cpuinfo`、`uptime`、`self/status` 与 `/proc/<pid>` 进程数）。
+  - **macOS**：直接以固定 argv 调用 `/usr/sbin/sysctl`、`/usr/bin/vm_stat` 与 `/bin/ps`，真实采集主机名、CPU 核心/型号、负载均值、运行时长、内存/交换分区、进程总数及当前进程 PID/RSS/线程数。
+  - **Windows**：以固定 argv 调用 `powershell.exe` CIM 查询，并支持不可用时的安全降级。
+- **有界读取与严格校验**：强制执行字节上限，拒绝嵌入 `\0`、负值与整数/单位换算溢出，兼容 `\r\n` 与 `\n` 行尾。
 - **可测试 Provider 抽象**：内置 `SysInfoProvider` trait、`NativeSysInfoProvider` 与确定性 `MockSysInfoProvider`，便于业务层与监控组件注入 mock 快照。
 
 ## 快速开始
@@ -52,15 +55,15 @@ let uptimeSec = try sysinfo.ParseLinuxUptime("12345.67 98765.43\n")
 
 - **错误类型**：`SysInfoErrorKind`（`Unsupported`、`Parse`、`LimitExceeded`、`Io`）、`SysInfoError`
 - **快照结构体**：`HostInfo`、`MemoryInfo`、`CpuInfo`、`ProcessInfo`、`SystemSnapshot`
-- **解析函数**：`ParseLinuxMemInfo`、`ParseLinuxLoadAvg`、`ParseLinuxCpuInfo`、`ParseLinuxProcStatus`、`ParseLinuxUptime`
+- **解析函数**：`ParseLinuxMemInfo`、`ParseLinuxLoadAvg`、`ParseLinuxCpuInfo`、`ParseLinuxProcStatus`、`ParseLinuxUptime`、`ParseMacosSysctlBatch`、`ParseMacosVmStat`、`ParseMacosPsTable`、`ParseMacosLoadAvg`、`ParseMacosBootTimeSec`、`ParseMacosSwapUsage`、`ParseWindowsCimKeyValues`
 - **Provider 与入口**：`SysInfoProvider`、`NativeSysInfoProvider`、`MockSysInfoProvider`、`CollectSnapshot()`
-- **输入上限常量**：`MAX_MEMINFO_BYTES`（`262144`）、`MAX_LOADAVG_BYTES`（`4096`）、`MAX_CPUINFO_BYTES`（`1048576`）、`MAX_PROC_STATUS_BYTES`（`262144`）、`MAX_UPTIME_BYTES`（`4096`）、`MAX_HOSTNAME_BYTES`（`1024`）
+- **输入上限常量**：`MAX_MEMINFO_BYTES`（`262144`）、`MAX_LOADAVG_BYTES`（`4096`）、`MAX_CPUINFO_BYTES`（`1048576`）、`MAX_PROC_STATUS_BYTES`（`262144`）、`MAX_UPTIME_BYTES`（`4096`）、`MAX_HOSTNAME_BYTES`（`1024`）、`MAX_MACOS_CMD_BYTES`（`2097152`）
 
 ## 已知限制（Known Limitations）
 
-- **macOS / Windows 降级行为**：Lin `0.20.2` 的 `std.os` 未提供主机名、PID、内存、CPU 与运行时长系统调用。为保持 100% 纯 Lin 且零外部子进程，`CollectSnapshot()` 仅填充 `host.os`、`host.arch` 与 `host.hostname`（来自环境变量 `HOSTNAME` / `COMPUTERNAME`），其余不可用数值字段诚实保持 `0` / `0.0`。
-- **Linux `/proc` 上限与部分降级**：超过 `MAX_*_BYTES` 预算的输入将返回 `.LimitExceeded`；在 `CollectSnapshot()` 中若某单项 `/proc` 文件读取失败，该字段保持零值，不影响其余可读项。
-- **无文件系统/进程目标（`wasm32`、`js`、bare）**：`CollectSnapshot()` 返回 `SystemSnapshot.Empty()`，全部 `ParseLinux*` 纯解析函数仍可正常使用。
+- **单项采集失败降级**：在 Linux（`/proc`）、macOS（`sysctl`/`vm_stat`/`ps`）与 Windows（`powershell.exe` CIM）上，若某单项采集失败仅对应字段保持零值，不影响其余已采集指标；所有子进程调用均采用固定 argv，不经过 shell 解释器。
+- **输入上限校验**：超过 `MAX_*_BYTES` 预算的输入返回 `.LimitExceeded`。
+- **无文件系统/进程/线程目标（`wasm32`、`js`、bare）**：`CollectSnapshot()` 返回 `SystemSnapshot.Empty()`，全部 `ParseLinux*`、`ParseMacos*` 与 `ParseWindows*` 纯解析函数仍可正常使用。
 
 ## 性能基线（Performance Baselines）
 

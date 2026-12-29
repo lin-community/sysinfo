@@ -1,0 +1,519 @@
+//! Pure Sans-IO parsers for macOS (`sysctl`, `vm_stat`, `ps`) and Windows system metrics.
+//! Zero OS/FS/process dependencies — compiles and tests cleanly on Linux, macOS, Windows, and WASM.
+
+import std.strings
+
+/// Maximum accepted byte length for macOS `sysctl` / `vm_stat` / `ps` outputs.
+pub const MAX_MACOS_CMD_BYTES: I64 = 2097152
+
+/// Parsed subset of macOS `sysctl -n` batch output.
+pub struct MacosSysctlInfo {
+	pub hostname: String
+	pub logicalCores: I64
+	pub modelName: String
+	pub totalBytes: I64
+	pub loadAvg1m: F64
+	pub loadAvg5m: F64
+	pub loadAvg15m: F64
+	pub bootTimeSec: I64
+	pub swapTotalBytes: I64
+	pub swapFreeBytes: I64
+}
+
+/// Parsed macOS `vm_stat` memory counters.
+pub struct MacosVmStatInfo {
+	pub pageSize: I64
+	pub availableBytes: I64
+	pub usedBytes: I64
+}
+
+/// Parsed process table summary from `ps -o pid=,ppid=,rss=,comm= -A`.
+pub struct MacosPsSummary {
+	pub processCount: I64
+	pub selfProcess: ProcessInfo
+}
+
+fun MacosIsSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fun MacosParseNonNegInt(s: String) -> ?I64 {
+	let t = s.Trim()
+	let b = t.Bytes()
+	if b.Len() == 0 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c < b'0' || c > b'9' {
+			return .None
+		}
+		let d = (c - b'0') as I64
+		if acc > (9223372036854775807 - d) / 10 {
+			return .None
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun MacosParseNonNegFloat(s: String) -> ?F64 {
+	let t = s.Trim()
+	let b = t.Bytes()
+	if b.Len() == 0 {
+		return .None
+	}
+	var intPart: F64 = 0.0
+	var fracPart: F64 = 0.0
+	var fracDiv: F64 = 1.0
+	var seenDot = false
+	var seenDigit = false
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'.' {
+			if seenDot {
+				return .None
+			}
+			seenDot = true
+		} else if c >= b'0' && c <= b'9' {
+			seenDigit = true
+			let d = (c - b'0') as F64
+			if !seenDot {
+				intPart = intPart * 10.0 + d
+			} else {
+				fracDiv = fracDiv * 10.0
+				fracPart = fracPart + d / fracDiv
+			}
+		} else {
+			return .None
+		}
+		i += 1
+	}
+	if !seenDigit {
+		return .None
+	}
+	.Some(intPart + fracPart)
+}
+
+/// Parses a macOS `sysctl` size token like `"9216.00M"`, `"1.50G"`, `"512.00K"`, or `"1024B"`.
+fun MacosParseSizeTokenToBytes(tok: String) -> ?I64 {
+	let t = tok.Trim()
+	let b = t.Bytes()
+	if b.Len() == 0 {
+		return .None
+	}
+	let last = b[b.Len() - 1]
+	var mult: F64 = 1.0
+	var numStr = t
+	if last == b'M' || last == b'm' {
+		mult = 1048576.0
+		numStr = String.FromBytes(b[0..b.Len() - 1])
+	} else if last == b'G' || last == b'g' {
+		mult = 1073741824.0
+		numStr = String.FromBytes(b[0..b.Len() - 1])
+	} else if last == b'K' || last == b'k' {
+		mult = 1024.0
+		numStr = String.FromBytes(b[0..b.Len() - 1])
+	} else if last == b'B' || last == b'b' {
+		mult = 1.0
+		numStr = String.FromBytes(b[0..b.Len() - 1])
+	}
+	match MacosParseNonNegFloat(numStr) {
+		.Some(v) => .Some((v * mult) as I64)
+		.None => .None
+	}
+}
+
+fun SplitLinesRaw(text: String) -> List[String] {
+	let b = text.Bytes()
+	let n = b.Len()
+	let out = List[String].WithCapacity(16)
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || b[i] == b'\n' {
+			var end = i
+			if end > start && b[end - 1] == b'\r' {
+				end -= 1
+			}
+			out.Push(String.FromBytes(b[start..end]))
+			start = i + 1
+		}
+		i += 1
+	}
+	out
+}
+
+fun SplitWhitespaceTokens(line: String) -> List[String] {
+	let b = line.Bytes()
+	let n = b.Len()
+	let out = List[String].WithCapacity(8)
+	var i: I64 = 0
+	for i < n {
+		for i < n && MacosIsSpace(b[i]) {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		let start = i
+		for i < n && !MacosIsSpace(b[i]) {
+			i += 1
+		}
+		out.Push(String.FromBytes(b[start..i]))
+	}
+	out
+}
+
+/// Parses `vm.loadavg` formatted as `"{ 2.99 3.97 4.21 }"`.
+pub fun ParseMacosLoadAvg(raw: String) -> struct(F64, F64, F64) ! SysInfoError {
+	let toks = SplitWhitespaceTokens(raw)
+	let nums = List[F64].WithCapacity(3)
+	var i: I64 = 0
+	for i < toks.Len() && nums.Len() < 3 {
+		match MacosParseNonNegFloat(toks[i]) {
+			.Some(v) => nums.Push(v)
+			.None => {}
+		}
+		i += 1
+	}
+	if nums.Len() < 3 {
+		return .Err(SysInfoError.New(.Parse, "invalid macOS vm.loadavg format"))
+	}
+	.Ok(.(nums[0], nums[1], nums[2]))
+}
+
+/// Parses `kern.boottime` formatted as `"{ sec = 1797648172, usec = 392263 } ..."`.
+pub fun ParseMacosBootTimeSec(raw: String) -> I64 ! SysInfoError {
+	let idx = match raw.IndexOf("sec =") {
+		.Some(p) => p + 5
+		.None => return .Err(SysInfoError.New(.Parse, "missing sec= in macOS kern.boottime"))
+	}
+	let b = raw.Bytes()
+	var i = idx
+	for i < b.Len() && (b[i] == b' ' || b[i] == b'\t') {
+		i += 1
+	}
+	let start = i
+	for i < b.Len() && b[i] >= b'0' && b[i] <= b'9' {
+		i += 1
+	}
+	if i <= start {
+		return .Err(SysInfoError.New(.Parse, "missing digits in macOS kern.boottime"))
+	}
+	match MacosParseNonNegInt(String.FromBytes(b[start..i])) {
+		.Some(sec) => .Ok(sec)
+		.None => .Err(SysInfoError.New(.Parse, "overflow in macOS kern.boottime"))
+	}
+}
+
+/// Parses `vm.swapusage` formatted as `"total = 9216.00M  used = 7591.12M  free = 1624.88M  (encrypted)"`.
+pub fun ParseMacosSwapUsage(raw: String) -> struct(I64, I64) ! SysInfoError {
+	let toks = SplitWhitespaceTokens(raw)
+	var totalBytes: I64 = 0
+	var freeBytes: I64 = 0
+	var gotTotal = false
+	var gotFree = false
+	var i: I64 = 0
+	for i + 2 < toks.Len() {
+		if toks[i] == "total" && toks[i + 1] == "=" {
+			if let .Some(v) = MacosParseSizeTokenToBytes(toks[i + 2]) {
+				totalBytes = v
+				gotTotal = true
+			}
+		} else if toks[i] == "free" && toks[i + 1] == "=" {
+			if let .Some(v) = MacosParseSizeTokenToBytes(toks[i + 2]) {
+				freeBytes = v
+				gotFree = true
+			}
+		}
+		i += 1
+	}
+	if !gotTotal && !gotFree {
+		return .Err(SysInfoError.New(.Parse, "missing total/free in macOS vm.swapusage"))
+	}
+	.Ok(.(totalBytes, freeBytes))
+}
+
+/// Parses the 7-line output of:
+/// `sysctl -n kern.hostname hw.ncpu machdep.cpu.brand_string hw.memsize vm.loadavg kern.boottime vm.swapusage`.
+pub fun ParseMacosSysctlBatch(raw: String) -> MacosSysctlInfo ! SysInfoError {
+	if raw.Bytes().Len() > MAX_MACOS_CMD_BYTES {
+		return .Err(SysInfoError.New(.LimitExceeded, "sysctl output exceeds limit"))
+	}
+	let lines = SplitLinesRaw(raw)
+	if lines.Len() < 6 {
+		return .Err(SysInfoError.New(.Parse, "incomplete macOS sysctl batch output"))
+	}
+	let hostname = lines[0].Trim()
+	let cores = match MacosParseNonNegInt(lines[1]) {
+		.Some(c) => c
+		.None => return .Err(SysInfoError.New(.Parse, "invalid hw.ncpu value"))
+	}
+	let model = lines[2].Trim()
+	let memBytes = match MacosParseNonNegInt(lines[3]) {
+		.Some(m) => m
+		.None => return .Err(SysInfoError.New(.Parse, "invalid hw.memsize value"))
+	}
+	let loads = try ParseMacosLoadAvg(lines[4])
+	let bootSec = try ParseMacosBootTimeSec(lines[5])
+	var swapTotal: I64 = 0
+	var swapFree: I64 = 0
+	if lines.Len() >= 7 && lines[6].Trim().Len() > 0 {
+		match ParseMacosSwapUsage(lines[6]) {
+			.Ok(sw) => {
+				swapTotal = sw.0
+				swapFree = sw.1
+			}
+			.Err(_) => {}
+		}
+	}
+	.Ok(MacosSysctlInfo{
+		hostname: hostname
+		logicalCores: cores
+		modelName: model
+		totalBytes: memBytes
+		loadAvg1m: loads.0
+		loadAvg5m: loads.1
+		loadAvg15m: loads.2
+		bootTimeSec: bootSec
+		swapTotalBytes: swapTotal
+		swapFreeBytes: swapFree
+	})
+}
+
+/// Parses macOS `vm_stat` output to compute page size, available bytes, and used bytes.
+pub fun ParseMacosVmStat(raw: String, totalBytes: I64) -> MacosVmStatInfo ! SysInfoError {
+	if raw.Bytes().Len() > MAX_MACOS_CMD_BYTES {
+		return .Err(SysInfoError.New(.LimitExceeded, "vm_stat output exceeds limit"))
+	}
+	let lines = SplitLinesRaw(raw)
+	var pageSize: I64 = 4096
+	var freePages: I64 = 0
+	var inactivePages: I64 = 0
+	var specPages: I64 = 0
+	var purgeablePages: I64 = 0
+	var activePages: I64 = 0
+	var wiredPages: I64 = 0
+	var seenAny = false
+
+	var i: I64 = 0
+	for i < lines.Len() {
+		let line = lines[i]
+		match line.IndexOf("page size of ") {
+			.Some(p) => {
+				let lb = line.Bytes()
+				var j = p + 13
+				let start = j
+				for j < lb.Len() && lb[j] >= b'0' && lb[j] <= b'9' {
+					j += 1
+				}
+				if j > start {
+					if let .Some(ps) = MacosParseNonNegInt(String.FromBytes(lb[start..j])) {
+						if ps > 0 {
+							pageSize = ps
+						}
+					}
+				}
+			}
+			.None => {}
+		}
+		match line.IndexOf(":") {
+			.Some(colon) => {
+				let lb = line.Bytes()
+				let key = String.FromBytes(lb[0..colon]).Trim()
+				var valRaw = String.FromBytes(lb[colon + 1..lb.Len()]).Trim()
+				let vb = valRaw.Bytes()
+				if vb.Len() > 0 && vb[vb.Len() - 1] == b'.' {
+					valRaw = String.FromBytes(vb[0..vb.Len() - 1]).Trim()
+				}
+				if let .Some(pages) = MacosParseNonNegInt(valRaw) {
+					if key == "Pages free" {
+						freePages = pages
+						seenAny = true
+					} else if key == "Pages inactive" {
+						inactivePages = pages
+						seenAny = true
+					} else if key == "Pages speculative" {
+						specPages = pages
+						seenAny = true
+					} else if key == "Pages purgeable" {
+						purgeablePages = pages
+						seenAny = true
+					} else if key == "Pages active" {
+						activePages = pages
+						seenAny = true
+					} else if key == "Pages wired down" {
+						wiredPages = pages
+						seenAny = true
+					}
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	if !seenAny {
+		return .Err(SysInfoError.New(.Parse, "no valid page counters found in vm_stat output"))
+	}
+	let avail = (freePages + inactivePages + specPages + purgeablePages) * pageSize
+	let clampedAvail = if totalBytes > 0 && avail > totalBytes {
+		totalBytes
+	} else {
+		avail
+	}
+	let used = if totalBytes > 0 {
+		if totalBytes >= clampedAvail {
+			totalBytes - clampedAvail
+		} else {
+			0
+		}
+	} else {
+		(activePages + wiredPages) * pageSize
+	}
+	.Ok(MacosVmStatInfo{ pageSize: pageSize; availableBytes: clampedAvail; usedBytes: used })
+}
+
+/// Parses `ps -o pid=,ppid=,rss=,comm= -A` output, counts total running OS processes,
+/// and locates the parent process of `childPid` (which is the calling Lin process itself!).
+pub fun ParseMacosPsTable(raw: String, childPid: I64) -> MacosPsSummary ! SysInfoError {
+	if raw.Bytes().Len() > MAX_MACOS_CMD_BYTES {
+		return .Err(SysInfoError.New(.LimitExceeded, "ps output exceeds limit"))
+	}
+	let lines = SplitLinesRaw(raw)
+	var procCount: I64 = 0
+	var targetPid: I64 = 0
+
+	// First pass: count valid process rows and discover our own PID (= ppid of childPid)
+	var i: I64 = 0
+	for i < lines.Len() {
+		let t = lines[i].Trim()
+		if t.Len() > 0 {
+			let toks = SplitWhitespaceTokens(t)
+			if toks.Len() >= 3 {
+				if let .Some(pid) = MacosParseNonNegInt(toks[0]) {
+					procCount += 1
+					if childPid > 0 && pid == childPid {
+						if let .Some(ppid) = MacosParseNonNegInt(toks[1]) {
+							targetPid = ppid
+						}
+					}
+				}
+			}
+		}
+		i += 1
+	}
+
+	var selfProc = ProcessInfo{
+		pid: targetPid
+		name: ""
+		rssBytes: 0
+		threads: 0
+	}
+	if targetPid > 0 {
+		var j: I64 = 0
+		for j < lines.Len() {
+			let t = lines[j].Trim()
+			if t.Len() > 0 {
+				let toks = SplitWhitespaceTokens(t)
+				if toks.Len() >= 4 {
+					if let .Some(pid) = MacosParseNonNegInt(toks[0]) {
+						if pid == targetPid {
+							selfProc.pid = pid
+							if let .Some(rssKb) = MacosParseNonNegInt(toks[2]) {
+								selfProc.rssBytes = rssKb * 1024
+							}
+							// Extract basename of comm path
+							let comm = toks[3]
+							let cb = comm.Bytes()
+							var slash: I64 = -1
+							var s: I64 = 0
+							for s < cb.Len() {
+								if cb[s] == b'/' {
+									slash = s
+								}
+								s += 1
+							}
+							selfProc.name = if slash >= 0 && slash + 1 < cb.Len() {
+								String.FromBytes(cb[slash + 1..cb.Len()])
+							} else {
+								comm
+							}
+							break
+						}
+					}
+				}
+			}
+			j += 1
+		}
+	}
+	.Ok(MacosPsSummary{ processCount: procCount; selfProcess: selfProc })
+}
+
+/// Parses Windows key=value lines emitted by PowerShell CIM query:
+/// `hostname=...`, `cores=...`, `model=...`, `total_bytes=...`, `free_bytes=...`, `uptime_sec=...`, `proc_count=...`.
+pub fun ParseWindowsCimKeyValues(raw: String) -> SystemSnapshot ! SysInfoError {
+	if raw.Bytes().Len() > MAX_MACOS_CMD_BYTES {
+		return .Err(SysInfoError.New(.LimitExceeded, "windows cim output exceeds limit"))
+	}
+	var snap = SystemSnapshot.Empty()
+	snap.host.os = "windows"
+	let lines = SplitLinesRaw(raw)
+	var seen: I64 = 0
+	var i: I64 = 0
+	for i < lines.Len() {
+		let ln = lines[i].Trim()
+		match ln.IndexOf("=") {
+			.Some(eq) => {
+				let lb = ln.Bytes()
+				let k = String.FromBytes(lb[0..eq]).Trim()
+				let v = String.FromBytes(lb[eq + 1..lb.Len()]).Trim()
+				if k == "hostname" {
+					snap.host.hostname = v
+					seen += 1
+				} else if k == "cores" {
+					if let .Some(n) = MacosParseNonNegInt(v) {
+						snap.cpu.logicalCores = n
+						seen += 1
+					}
+				} else if k == "model" {
+					snap.cpu.modelName = v
+					seen += 1
+				} else if k == "total_bytes" {
+					if let .Some(n) = MacosParseNonNegInt(v) {
+						snap.memory.totalBytes = n
+						seen += 1
+					}
+				} else if k == "free_bytes" {
+					if let .Some(n) = MacosParseNonNegInt(v) {
+						snap.memory.availableBytes = n
+						seen += 1
+					}
+				} else if k == "uptime_sec" {
+					if let .Some(n) = MacosParseNonNegInt(v) {
+						snap.host.uptimeSec = n
+						seen += 1
+					}
+				} else if k == "proc_count" {
+					if let .Some(n) = MacosParseNonNegInt(v) {
+						snap.host.processCount = n
+						seen += 1
+					}
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	if seen == 0 {
+		return .Err(SysInfoError.New(.Parse, "no recognized keys in windows cim output"))
+	}
+	if snap.memory.totalBytes >= snap.memory.availableBytes {
+		snap.memory.usedBytes = snap.memory.totalBytes - snap.memory.availableBytes
+	}
+	.Ok(snap)
+}

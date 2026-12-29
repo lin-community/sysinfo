@@ -1,10 +1,15 @@
-//! Native host collector using `std.os` and bounded `std.fs` reads (zero subprocesses).
+//! Native host collector:
+//! - Linux: zero-subprocess bounded reads of `/proc/*`
+//! - macOS: argv-only queries to `/usr/sbin/sysctl`, `/usr/bin/vm_stat`, and `/bin/ps` (zero shell)
+//! - Windows: argv-only PowerShell CIM query with honest fallback if unavailable
 
-@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
 
 import std.fs
 import std.os
+import std.process as proc
 import std.strings
+import std.time
 
 fun ReadFileBounded(path: String, maxBytes: I64) -> String ! SysInfoError {
 	if maxBytes < 0 {
@@ -61,6 +66,173 @@ fun EnvHostnameFallback() -> String {
 		}
 	}
 	""
+}
+
+fun RunArgvCapture(program: String, args: Slice[String], maxBytes: I64) -> struct(I64, String) ! SysInfoError {
+	var cmd = proc.Command.New(program)
+	cmd.Args(args)
+	cmd.Stdin(.Null)
+	cmd.Stdout(.Piped)
+	cmd.Stderr(.Null)
+	var child = match cmd.Spawn() {
+		.Ok(c) => c
+		.Err(e) => return .Err(SysInfoError.New(.Io, "spawn " + program + " failed: " + e.ToString()))
+	}
+	let childPid = child.Pid()
+	let outBuf = List[U8].WithCapacity(4096)
+	match child.TakeStdout() {
+		.Some(sOut) => {
+			var reader = sOut
+			defer reader.Close()
+			for outBuf.Len() < maxBytes {
+				let rem = maxBytes - outBuf.Len()
+				let chunk = if rem > 8192 { 8192 } else { rem }
+				match reader.Read(outBuf, chunk) {
+					.Ok(n) => {
+						if n <= 0 {
+							break
+						}
+					}
+					.Err(e) => {
+						if e.kind == .Interrupted {
+							continue
+						}
+						break
+					}
+				}
+			}
+		}
+		.None => {}
+	}
+	let code = match child.Wait() {
+		.Ok(c) => c
+		.Err(_) => -1
+	}
+	child.Close()
+	if code != 0 {
+		return .Err(SysInfoError.New(.Io, program + " exited with code " + code.ToString()))
+	}
+	.Ok(.(childPid, String.FromBytes(outBuf.AsSlice())))
+}
+
+fun CollectMacosSnapshot(var snap: SystemSnapshot) -> SystemSnapshot {
+	// 1) Batch sysctl query (single argv-only exec, zero shell)
+	let sysctlArgs: Array[String, 8] = [
+		"-n", "kern.hostname", "hw.ncpu", "machdep.cpu.brand_string", "hw.memsize", "vm.loadavg",
+		"kern.boottime", "vm.swapusage",
+	]
+	match RunArgvCapture("/usr/sbin/sysctl", sysctlArgs.AsSlice(), 16384) {
+		.Ok(res) => {
+			match ParseMacosSysctlBatch(res.1) {
+				.Ok(sc) => {
+					snap.host.hostname = if sc.hostname.Len() > 0 {
+						sc.hostname
+					} else {
+						EnvHostnameFallback()
+					}
+					let nowSec = time.SystemTime.Now().UnixMillis() / 1000
+					if nowSec > sc.bootTimeSec && sc.bootTimeSec > 0 {
+						snap.host.uptimeSec = nowSec - sc.bootTimeSec
+					}
+					snap.cpu.logicalCores = sc.logicalCores
+					snap.cpu.modelName = sc.modelName
+					snap.cpu.loadAvg1m = sc.loadAvg1m
+					snap.cpu.loadAvg5m = sc.loadAvg5m
+					snap.cpu.loadAvg15m = sc.loadAvg15m
+					snap.memory.totalBytes = sc.totalBytes
+					snap.memory.swapTotalBytes = sc.swapTotalBytes
+					snap.memory.swapFreeBytes = sc.swapFreeBytes
+				}
+				.Err(_) => {
+					snap.host.hostname = EnvHostnameFallback()
+				}
+			}
+		}
+		.Err(_) => {
+			snap.host.hostname = EnvHostnameFallback()
+		}
+	}
+
+	// 2) vm_stat for real available/used physical memory
+	let emptyArgs: Array[String, 0] = []
+	match RunArgvCapture("/usr/bin/vm_stat", emptyArgs.AsSlice(), 16384) {
+		.Ok(res) => {
+			match ParseMacosVmStat(res.1, snap.memory.totalBytes) {
+				.Ok(vm) => {
+					snap.memory.availableBytes = vm.availableBytes
+					snap.memory.usedBytes = vm.usedBytes
+				}
+				.Err(_) => {}
+			}
+		}
+		.Err(_) => {}
+	}
+
+	// 3) ps for total process count + current process pid/rss/name (matched via child's ppid)
+	let psArgs: Array[String, 3] = ["-o", "pid=,ppid=,rss=,comm=", "-A"]
+	match RunArgvCapture("/bin/ps", psArgs.AsSlice(), MAX_MACOS_CMD_BYTES) {
+		.Ok(res) => {
+			match ParseMacosPsTable(res.1, res.0) {
+				.Ok(ps) => {
+					snap.host.processCount = ps.processCount
+					snap.process = ps.selfProcess
+				}
+				.Err(_) => {}
+			}
+		}
+		.Err(_) => {}
+	}
+
+	// 4) Thread count for current process via `ps -M -p <pid>`
+	if snap.process.pid > 0 {
+		let thArgs: Array[String, 3] = ["-M", "-p", snap.process.pid.ToString()]
+		match RunArgvCapture("/bin/ps", thArgs.AsSlice(), 65536) {
+			.Ok(res) => {
+				let lines = SplitLinesRaw(res.1)
+				var nonEmpty: I64 = 0
+				var i: I64 = 0
+				for i < lines.Len() {
+					if lines[i].Trim().Len() > 0 {
+						nonEmpty += 1
+					}
+					i += 1
+				}
+				if nonEmpty > 1 {
+					snap.process.threads = nonEmpty - 1
+				} else if nonEmpty == 1 {
+					snap.process.threads = 1
+				}
+			}
+			.Err(_) => {}
+		}
+	}
+	snap
+}
+
+fun CollectWindowsSnapshot(var snap: SystemSnapshot) -> SystemSnapshot {
+	snap.host.hostname = EnvHostnameFallback()
+	let script = "$os=Get-CimInstance Win32_OperatingSystem; $cpu=Get-CimInstance Win32_Processor | Select-Object -First 1; $procs=(Get-Process).Count; Write-Output ('hostname='+$env:COMPUTERNAME); Write-Output ('cores='+[Environment]::ProcessorCount); Write-Output ('model='+$cpu.Name); Write-Output ('total_bytes='+([int64]$os.TotalVisibleMemorySize*1024)); Write-Output ('free_bytes='+([int64]$os.FreePhysicalMemory*1024)); Write-Output ('uptime_sec='+[int64]((Get-Date)-$os.LastBootUpTime).TotalSeconds); Write-Output ('proc_count='+$procs)"
+	let psArgs: Array[String, 4] = ["-NoProfile", "-NonInteractive", "-Command", script]
+	match RunArgvCapture("powershell.exe", psArgs.AsSlice(), 16384) {
+		.Ok(res) => {
+			match ParseWindowsCimKeyValues(res.1) {
+				.Ok(parsed) => {
+					snap.host.hostname = if parsed.host.hostname.Len() > 0 {
+						parsed.host.hostname
+					} else {
+						snap.host.hostname
+					}
+					snap.host.uptimeSec = parsed.host.uptimeSec
+					snap.host.processCount = parsed.host.processCount
+					snap.cpu = parsed.cpu
+					snap.memory = parsed.memory
+				}
+				.Err(_) => {}
+			}
+		}
+		.Err(_) => {}
+	}
+	snap
 }
 
 fun CollectNativeSnapshot() -> SystemSnapshot {
@@ -141,10 +313,31 @@ fun CollectNativeSnapshot() -> SystemSnapshot {
 			}
 			.Err(_) => {}
 		}
+		match fs.ListEntries("/proc") {
+			.Ok(entries) => {
+				var count: I64 = 0
+				var i: I64 = 0
+				for i < entries.Len() {
+					if let .Some(_) = MacosParseNonNegInt(entries[i]) {
+						count += 1
+					}
+					i += 1
+				}
+				snap.host.processCount = count
+			}
+			.Err(_) => {}
+		}
 		return snap
 	}
 
-	// Non-Linux fallback (macOS / Windows): zero external commands, unavailable counters stay 0.
+	if BuildTarget.OS == .MacOS {
+		return CollectMacosSnapshot(var snap)
+	}
+
+	if BuildTarget.OS == .Windows {
+		return CollectWindowsSnapshot(var snap)
+	}
+
 	snap.host.hostname = EnvHostnameFallback()
 	snap
 }

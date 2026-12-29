@@ -6,6 +6,7 @@ pub struct HostInfo {
 	pub arch: String
 	pub hostname: String
 	pub uptimeSec: I64
+	pub processCount: I64 = 0
 }
 
 /// System memory and swap counters in bytes.
