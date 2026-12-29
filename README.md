@@ -1,3 +1,5 @@
+English | [简体中文](README.zh-CN.md)
+
 # sysinfo
 
 Zero-dependency, 100% pure-Lin cross-platform system information library for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0`).
@@ -12,13 +14,18 @@ Provides:
 - **Bounded parsing & strict validation**: strict byte-size caps, embedded-NUL rejection, CRLF/LF tolerance, and checked integer/unit arithmetic (no silent overflow).
 - **Provider abstraction** (`SysInfoProvider`, `NativeSysInfoProvider`, `MockSysInfoProvider`) for clean dependency injection and deterministic testing.
 
+## Requirements
+
+- Lin `>= 0.22.0`
+- Zero external dependencies
+
 ## Quick Start
 
 Add to `lin.toml`:
 
 ```toml
 [dependencies]
-sysinfo = { pkg = "lin-community/sysinfo", version = ">=0.1.0" }
+"lin-community/sysinfo" = "0.1.2"
 ```
 
 Collect a host snapshot or inject a mock provider:
@@ -65,9 +72,9 @@ let uptimeSec = try sysinfo.ParseLinuxUptime("12345.67 98765.43\n")
 - **Input size limits**: Payloads larger than the configured `MAX_*_BYTES` constants return `.LimitExceeded`.
 - **No-FS / No-Process / No-Threads targets (`wasm32`, `js`, bare)**: `CollectSnapshot()` returns `SystemSnapshot.Empty()`, while all `ParseLinux*`, `ParseMacos*`, and `ParseWindows*` Sans-IO functions remain fully available.
 
-## Performance Baselines
+## Performance Baselines (Historical)
 
-Measured with `lin bench 0.20.2 | aarch64-macos | samples=5, warmup=50ms, time=200ms`:
+Historical baseline measured with `lin bench` on `0.20.2` (`aarch64-macos | samples=5, warmup=50ms, time=200ms`):
 
 | Benchmark | Median | Mean | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: |

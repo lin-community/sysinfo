@@ -1,3 +1,5 @@
+[English](README.md) | 简体中文
+
 # sysinfo
 
 面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0`）的零依赖、100% 纯 Lin 跨平台系统信息采集库。
@@ -12,13 +14,18 @@
 - **有界读取与严格校验**：强制执行字节上限，拒绝嵌入 `\0`、负值与整数/单位换算溢出，兼容 `\r\n` 与 `\n` 行尾。
 - **可测试 Provider 抽象**：内置 `SysInfoProvider` trait、`NativeSysInfoProvider` 与确定性 `MockSysInfoProvider`，便于业务层与监控组件注入 mock 快照。
 
+## 环境要求
+
+- Lin `>= 0.22.0`
+- 零外部依赖
+
 ## 快速开始
 
 在 `lin.toml` 中添加依赖：
 
 ```toml
 [dependencies]
-sysinfo = { pkg = "lin-community/sysinfo", version = ">=0.1.0" }
+"lin-community/sysinfo" = "0.1.2"
 ```
 
 采集主机快照或注入测试 Provider：
@@ -65,9 +72,9 @@ let uptimeSec = try sysinfo.ParseLinuxUptime("12345.67 98765.43\n")
 - **输入上限校验**：超过 `MAX_*_BYTES` 预算的输入返回 `.LimitExceeded`。
 - **无文件系统/进程/线程目标（`wasm32`、`js`、bare）**：`CollectSnapshot()` 返回 `SystemSnapshot.Empty()`，全部 `ParseLinux*`、`ParseMacos*` 与 `ParseWindows*` 纯解析函数仍可正常使用。
 
-## 性能基线（Performance Baselines）
+## 历史性能基线（Historical）
 
-测试环境：`lin bench 0.20.2 | aarch64-macos | samples=5, warmup=50ms, time=200ms`：
+以下为早期版本在 `lin 0.20.2` 上的历史实测数据（`aarch64-macos | samples=5, warmup=50ms, time=200ms`）：
 
 | 基准项 | 中位数 (Median) | 均值 (Mean) | 吞吐 (Throughput) | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: |
