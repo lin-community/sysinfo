@@ -69,6 +69,9 @@ fun EnvHostnameFallback() -> String {
 }
 
 fun RunArgvCapture(program: String, args: Slice[String], maxBytes: I64) -> struct(I64, String) ! SysInfoError {
+	if maxBytes < 0 {
+		return .Err(SysInfoError.New(.LimitExceeded, "negative capture limit"))
+	}
 	var cmd = proc.Command.New(program)
 	cmd.Args(args)
 	cmd.Stdin(.Null)
@@ -78,37 +81,71 @@ fun RunArgvCapture(program: String, args: Slice[String], maxBytes: I64) -> struc
 		.Ok(c) => c
 		.Err(e) => return .Err(SysInfoError.New(.Io, "spawn " + program + " failed: " + e.ToString()))
 	}
+	defer child.Close()
 	let childPid = child.Pid()
-	let outBuf = List[U8].WithCapacity(4096)
-	match child.TakeStdout() {
-		.Some(sOut) => {
-			var reader = sOut
-			defer reader.Close()
-			for outBuf.Len() < maxBytes {
-				let rem = maxBytes - outBuf.Len()
-				let chunk = if rem > 8192 { 8192 } else { rem }
-				match reader.Read(outBuf, chunk) {
+	let initCap = if maxBytes < 4096 { maxBytes } else { 4096 }
+	let outBuf = List[U8].WithCapacity(initCap)
+	var exceeded = false
+	var readErr: ?SysInfoError = .None
+	if let .Some(sOut) = child.TakeStdout() {
+		var reader = sOut
+		for outBuf.Len() < maxBytes {
+			let rem = maxBytes - outBuf.Len()
+			let chunk = if rem > 8192 { 8192 } else { rem }
+			match reader.Read(outBuf, chunk) {
+				.Ok(n) => {
+					if n <= 0 {
+						break
+					}
+				}
+				.Err(e) => {
+					if e.kind == .Interrupted {
+						continue
+					}
+					readErr = .Some(SysInfoError.New(.Io, "read stdout from " + program + " failed: " + e.ToString()))
+					break
+				}
+			}
+		}
+		if readErr == .None && outBuf.Len() >= maxBytes {
+			let probe = List[U8].WithCapacity(64)
+			for true {
+				match reader.Read(probe, 64) {
 					.Ok(n) => {
-						if n <= 0 {
-							break
+						if n > 0 {
+							exceeded = true
 						}
+						break
 					}
 					.Err(e) => {
 						if e.kind == .Interrupted {
 							continue
 						}
+						readErr = .Some(SysInfoError.New(.Io, "read stdout from " + program + " failed: " + e.ToString()))
 						break
 					}
 				}
 			}
 		}
-		.None => {}
+		// Close read end before Wait() so any still-writing child immediately sees EOF/EPIPE.
+		reader.Close()
+	}
+	if exceeded || readErr != .None {
+		// Kill before Wait() so a child producing more than maxBytes can never deadlock on a full pipe,
+		// then reap via Wait() to prevent zombies.
+		_ = child.Kill()
+		_ = child.Wait()
+		if exceeded {
+			return .Err(SysInfoError.New(.LimitExceeded, program + " output exceeds limit of " + maxBytes.ToString() + " bytes"))
+		}
+		if let .Some(err) = readErr {
+			return .Err(err)
+		}
 	}
 	let code = match child.Wait() {
 		.Ok(c) => c
-		.Err(_) => -1
+		.Err(e) => return .Err(SysInfoError.New(.Io, "wait for " + program + " failed: " + e.ToString()))
 	}
-	child.Close()
 	if code != 0 {
 		return .Err(SysInfoError.New(.Io, program + " exited with code " + code.ToString()))
 	}

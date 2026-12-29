@@ -360,7 +360,11 @@ pub fun ParseMacosVmStat(raw: String, totalBytes: I64) -> MacosVmStatInfo ! SysI
 	if !seenAny {
 		return .Err(SysInfoError.New(.Parse, "no valid page counters found in vm_stat output"))
 	}
-	let avail = (freePages + inactivePages + specPages + purgeablePages) * pageSize
+	let availPages = SatAdd(SatAdd(freePages, inactivePages), SatAdd(specPages, purgeablePages))
+	let avail = match availPages.CheckedMul(pageSize) {
+		.Some(v) => v
+		.None => return .Err(SysInfoError.New(.Parse, "vm_stat available bytes overflow"))
+	}
 	let clampedAvail = if totalBytes > 0 && avail > totalBytes {
 		totalBytes
 	} else {
@@ -373,7 +377,10 @@ pub fun ParseMacosVmStat(raw: String, totalBytes: I64) -> MacosVmStatInfo ! SysI
 			0
 		}
 	} else {
-		(activePages + wiredPages) * pageSize
+		match SatAdd(activePages, wiredPages).CheckedMul(pageSize) {
+			.Some(v) => v
+			.None => return .Err(SysInfoError.New(.Parse, "vm_stat used bytes overflow"))
+		}
 	}
 	.Ok(MacosVmStatInfo{ pageSize: pageSize; availableBytes: clampedAvail; usedBytes: used })
 }
@@ -425,7 +432,10 @@ pub fun ParseMacosPsTable(raw: String, childPid: I64) -> MacosPsSummary ! SysInf
 						if pid == targetPid {
 							selfProc.pid = pid
 							if let .Some(rssKb) = MacosParseNonNegInt(toks[2]) {
-								selfProc.rssBytes = rssKb * 1024
+								selfProc.rssBytes = match rssKb.CheckedMul(1024) {
+									.Some(v) => v
+									.None => I64.MAX
+								}
 							}
 							// Extract basename of comm path
 							let comm = toks[3]

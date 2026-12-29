@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_FS`]
+## Module `sysinfo` [Requires: `HAS_FS`]
 Error types and input size budgets for `sysinfo`.
 - `pub const MAX_MEMINFO_BYTES: I64` — Maximum accepted byte length for `/proc/meminfo` input.
 - `pub const MAX_LOADAVG_BYTES: I64` — Maximum accepted byte length for `/proc/loadavg` input.
@@ -31,11 +31,22 @@ Error types and input size budgets for `sysinfo`.
 - `pub fun ParseLinuxCpuInfo(text: String) -> Result[CpuInfo,SysInfoError]` — Parses Linux `/proc/cpuinfo` text into `CpuInfo` (load averages default to `0.0`).
 - `pub fun ParseLinuxProcStatus(text: String) -> Result[ProcessInfo,SysInfoError]` — Parses Linux `/proc/<pid>/status` text into `ProcessInfo`.
 - `pub fun ParseLinuxUptime(text: String) -> Result[I64,SysInfoError]` — Parses Linux `/proc/uptime` text and returns whole uptime seconds.
+- `pub const MAX_MACOS_CMD_BYTES: I64` — Maximum accepted byte length for macOS `sysctl` / `vm_stat` / `ps` outputs.
+- `pub struct MacosSysctlInfo { pub hostname: String pub logicalCores: I64 pub modelName: String pub totalBytes: I64 pub loadAvg1m: F64 pub loadAvg5m: F64 pub loadAvg15m: F64 pub bootTimeSec: I64 pub swapTotalBytes: I64 pub swapFreeBytes: I64 }` — Parsed subset of macOS `sysctl -n` batch output.
+- `pub struct MacosVmStatInfo { pub pageSize: I64 pub availableBytes: I64 pub usedBytes: I64 }` — Parsed macOS `vm_stat` memory counters.
+- `pub struct MacosPsSummary { pub processCount: I64 pub selfProcess: ProcessInfo }` — Parsed process table summary from `ps -o pid=,ppid=,rss=,comm= -A`.
+- `pub fun ParseMacosLoadAvg(raw: String) -> Result[AnonPos(F64,F64,F64),SysInfoError]` — Parses `vm.loadavg` formatted as `"{ 2.99 3.97 4.21 }"`.
+- `pub fun ParseMacosBootTimeSec(raw: String) -> Result[I64,SysInfoError]` — Parses `kern.boottime` formatted as `"{ sec = 1797648172, usec = 392263 } ..."`.
+- `pub fun ParseMacosSwapUsage(raw: String) -> Result[AnonPos(I64,I64),SysInfoError]` — Parses `vm.swapusage` formatted as `"total = 9216.00M  used = 7591.12M  free = 1624.88M  (encrypted)"`.
+- `pub fun ParseMacosSysctlBatch(raw: String) -> Result[MacosSysctlInfo,SysInfoError]` — Parses the 7-line output of:
+- `pub fun ParseMacosVmStat(raw: String, totalBytes: I64) -> Result[MacosVmStatInfo,SysInfoError]` — Parses macOS `vm_stat` output to compute page size, available bytes, and used bytes.
+- `pub fun ParseMacosPsTable(raw: String, childPid: I64) -> Result[MacosPsSummary,SysInfoError]` — Parses `ps -o pid=,ppid=,rss=,comm= -A` output, counts total running OS processes,
+- `pub fun ParseWindowsCimKeyValues(raw: String) -> Result[SystemSnapshot,SysInfoError]` — Parses Windows key=value lines emitted by PowerShell CIM query:
 - `pub struct NativeSysInfoProvider {}` — Native system information provider backed by Linux `/proc` or honest host fallbacks.
 - `pub fun NativeSysInfoProvider.New() -> NativeSysInfoProvider` — Creates a new `NativeSysInfoProvider`.
 - `pub fun NativeSysInfoProvider.Collect(self) -> SystemSnapshot` — Collects a snapshot from the current host without spawning external processes.
 - `pub fun CollectSnapshot() -> SystemSnapshot` — Collects a point-in-time `SystemSnapshot` from the current host.
-- `pub struct HostInfo { pub os: String pub arch: String pub hostname: String pub uptimeSec: I64 }` — Basic host identity and uptime metrics.
+- `pub struct HostInfo { pub os: String pub arch: String pub hostname: String pub uptimeSec: I64 pub processCount: I64 }` — Basic host identity and uptime metrics.
 - `pub struct MemoryInfo { pub totalBytes: I64 pub availableBytes: I64 pub usedBytes: I64 pub swapTotalBytes: I64 pub swapFreeBytes: I64 }` — System memory and swap counters in bytes.
 - `pub struct CpuInfo { pub logicalCores: I64 pub modelName: String pub loadAvg1m: F64 pub loadAvg5m: F64 pub loadAvg15m: F64 }` — Logical CPU count, model name, and 1/5/15 minute load averages.
 - `pub struct ProcessInfo { pub pid: I64 pub name: String pub rssBytes: I64 pub threads: I64 }` — Current process identity, resident memory, and thread count.

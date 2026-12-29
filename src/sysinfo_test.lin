@@ -575,6 +575,32 @@ fun TestReadFileBounded(t: ^testing.Test) {
 }
 
 @Test
+fun TestRunArgvCaptureLimitAndErrorsNoDeadlock(t: ^testing.Test) {
+	let emptyArgs: Array[String, 0] = []
+	ExpectErrKind(
+		t,
+		t.AssertErr(RunArgvCapture("/nonexistent/sysinfo_no_such_bin", emptyArgs.AsSlice(), -1)),
+		.LimitExceeded,
+	)
+	ExpectErrKind(t, t.AssertErr(RunArgvCapture("/nonexistent/sysinfo_no_such_bin", emptyArgs.AsSlice(), 64)), .Io)
+
+	if BuildTarget.OS == .MacOS || BuildTarget.OS == .Linux {
+		// /bin/ps -A produces far more than 16 bytes; RunArgvCapture must detect overflow,
+		// close the pipe + kill/reap the child without deadlocking, and return .LimitExceeded.
+		let psArgs: Array[String, 3] = ["-o", "pid=,ppid=,rss=,comm=", "-A"]
+		ExpectErrKind(t, t.AssertErr(RunArgvCapture("/bin/ps", psArgs.AsSlice(), 16)), .LimitExceeded)
+	}
+
+	// Overflowing vm_stat page count must return .Parse instead of wrapping.
+	let overflowVm = """
+		Mach Virtual Memory Statistics: (page size of 16384 bytes)
+		Pages free: 9223372036854775807.
+
+		"""
+	ExpectErrKind(t, t.AssertErr(ParseMacosVmStat(overflowVm, 0)), .Parse)
+}
+
+@Test
 fun TestStressParseInvariants(t: ^testing.Test) {
 	var i: I64 = 0
 	var coreSum: I64 = 0
