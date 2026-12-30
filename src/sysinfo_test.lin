@@ -92,6 +92,7 @@ fun BuildPadded(prefix: String, targetLen: I64, padChar: String) -> String {
 }
 
 // Keep concurrent --race test first per C19.
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentRace4Workers(t: ^testing.Test) {
 	let workers: I64 = 4
@@ -557,6 +558,7 @@ fun TestErrorFormatting(t: ^testing.Test) {
 	t.Equal(SysInfoError.New(.Io, "disk").ToString(), "io: disk")
 }
 
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
 @Test
 fun TestReadFileBounded(t: ^testing.Test) {
 	let base = t.TempDir()
@@ -574,6 +576,7 @@ fun TestReadFileBounded(t: ^testing.Test) {
 	ExpectErrKind(t, t.AssertErr(ReadFileBounded(dirPath.Join("missing.txt").ToString(), 64)), .Io)
 }
 
+@When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
 @Test
 fun TestRunArgvCaptureLimitAndErrorsNoDeadlock(t: ^testing.Test) {
 	let emptyArgs: Array[String, 0] = []

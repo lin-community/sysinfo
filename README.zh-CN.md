@@ -2,7 +2,7 @@
 
 # sysinfo
 
-面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0`）的零依赖、100% 纯 Lin 跨平台系统信息采集库。
+面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0-rc.1`）的零依赖、100% 纯 Lin 跨平台系统信息采集库。
 
 核心特性：
 
@@ -16,7 +16,7 @@
 
 ## 环境要求
 
-- Lin `>= 0.22.0`
+- Lin `>= 0.22.0-rc.1`
 - 零外部依赖
 
 ## 快速开始
@@ -25,7 +25,7 @@
 
 ```toml
 [dependencies]
-"lin-community/sysinfo" = "0.1.2"
+"lin-community/sysinfo" = "^0.1.4"
 ```
 
 采集主机快照或注入测试 Provider：
@@ -72,16 +72,16 @@ let uptimeSec = try sysinfo.ParseLinuxUptime("12345.67 98765.43\n")
 - **输入上限校验**：超过 `MAX_*_BYTES` 预算的输入返回 `.LimitExceeded`。
 - **无文件系统/进程/线程目标（`wasm32`、`js`、bare）**：`CollectSnapshot()` 返回 `SystemSnapshot.Empty()`，全部 `ParseLinux*`、`ParseMacos*` 与 `ParseWindows*` 纯解析函数仍可正常使用。
 
-## 历史性能基线（Historical）
+## 性能基准
 
-以下为早期版本在 `lin 0.20.2` 上的历史实测数据（`aarch64-macos | samples=5, warmup=50ms, time=200ms`）：
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`）下执行 `lin bench --opt speed --samples 5 --time 200ms .` 实测：
 
-| 基准项 | 中位数 (Median) | 均值 (Mean) | 吞吐 (Throughput) | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseLinuxMemInfo` | `13.4 us` | `14.4 us` | `21.9 MB/s` | `0 B` | `0` |
-| `BenchParseLinuxCpuInfo` | `27.9 us` | `27.2 us` | `25.3 MB/s` | `0 B` | `0` |
-| `BenchParseLinuxProcStatus` | `5.9 us` | `6.2 us` | `26.1 MB/s` | `0 B` | `0` |
-| `BenchCollectSnapshot` | `798.6 ns` | `830.0 ns` | `-` | `0 B` | `0` |
+| 基准项 | 优化前（`0.1.3`） | 优化后（`0.1.4`） | 加速比 | 吞吐 (Throughput) | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchParseLinuxMemInfo` | `2.0 us` | `1.4 us` | `1.43x` | `204.3 MB/s` | `0 B` | `0` |
+| `BenchParseLinuxCpuInfo` | `2.9 us` | `2.0 us` | `1.45x` | `360.0 MB/s` | `0 B` | `0` |
+| `BenchParseLinuxProcStatus` | `865.6 ns` | `849.4 ns` | `1.02x` | `181.9 MB/s` | `0 B` | `0` |
+| `BenchCollectSnapshot` | `31.6 ms` | `35.7 ms` | -（实时系统调用） | `-` | `1.0 MB` | `11313` |
 
 ## 本地验证
 

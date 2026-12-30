@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # sysinfo
 
-Zero-dependency, 100% pure-Lin cross-platform system information library for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0`).
+Zero-dependency, 100% pure-Lin cross-platform system information library for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0-rc.1`).
 
 Provides:
 
@@ -16,7 +16,7 @@ Provides:
 
 ## Requirements
 
-- Lin `>= 0.22.0`
+- Lin `>= 0.22.0-rc.1`
 - Zero external dependencies
 
 ## Quick Start
@@ -25,7 +25,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/sysinfo" = "0.1.2"
+"lin-community/sysinfo" = "^0.1.4"
 ```
 
 Collect a host snapshot or inject a mock provider:
@@ -72,16 +72,16 @@ let uptimeSec = try sysinfo.ParseLinuxUptime("12345.67 98765.43\n")
 - **Input size limits**: Payloads larger than the configured `MAX_*_BYTES` constants return `.LimitExceeded`.
 - **No-FS / No-Process / No-Threads targets (`wasm32`, `js`, bare)**: `CollectSnapshot()` returns `SystemSnapshot.Empty()`, while all `ParseLinux*`, `ParseMacos*`, and `ParseWindows*` Sans-IO functions remain fully available.
 
-## Performance Baselines (Historical)
+## Performance Baselines
 
-Historical baseline measured with `lin bench` on `0.20.2` (`aarch64-macos | samples=5, warmup=50ms, time=200ms`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` (`Lin 0.22.0-rc.1`, `aarch64-macos`):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseLinuxMemInfo` | `13.4 us` | `14.4 us` | `21.9 MB/s` | `0 B` | `0` |
-| `BenchParseLinuxCpuInfo` | `27.9 us` | `27.2 us` | `25.3 MB/s` | `0 B` | `0` |
-| `BenchParseLinuxProcStatus` | `5.9 us` | `6.2 us` | `26.1 MB/s` | `0 B` | `0` |
-| `BenchCollectSnapshot` | `798.6 ns` | `830.0 ns` | `-` | `0 B` | `0` |
+| Benchmark | Before (`0.1.3`) | After (`0.1.4`) | Speedup | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchParseLinuxMemInfo` | `2.0 us` | `1.4 us` | `1.43x` | `204.3 MB/s` | `0 B` | `0` |
+| `BenchParseLinuxCpuInfo` | `2.9 us` | `2.0 us` | `1.45x` | `360.0 MB/s` | `0 B` | `0` |
+| `BenchParseLinuxProcStatus` | `865.6 ns` | `849.4 ns` | `1.02x` | `181.9 MB/s` | `0 B` | `0` |
+| `BenchCollectSnapshot` | `31.6 ms` | `35.7 ms` | - (live OS syscalls) | `-` | `1.0 MB` | `11313` |
 
 ## Development
 

@@ -3,16 +3,29 @@
 //! Works identically across all build targets including `wasm32` and `js`.
 
 import core.math
-import std.strings
 
+@Inline
+@NoGC
+fun IsAsciiWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@Inline
 fun ValidateInput(text: String, maxBytes: I64, name: String) -> Unit ! SysInfoError {
-	let n = text.Len()
+	let bs = text.Bytes()
+	let n = bs.Len()
 	if n > maxBytes {
 		return .Err(SysInfoError.New(.LimitExceeded, name + " exceeds limit of " + maxBytes.ToString() + " bytes"))
 	}
 	var i: I64 = 0
+	for i + 4 <= n {
+		if bs[i] == 0u8 || bs[i + 1] == 0u8 || bs[i + 2] == 0u8 || bs[i + 3] == 0u8 {
+			return .Err(SysInfoError.New(.Parse, name + " contains NUL byte"))
+		}
+		i += 4
+	}
 	for i < n {
-		if text.ByteAt(i) == 0u8 {
+		if bs[i] == 0u8 {
 			return .Err(SysInfoError.New(.Parse, name + " contains NUL byte"))
 		}
 		i += 1
@@ -20,105 +33,117 @@ fun ValidateInput(text: String, maxBytes: I64, name: String) -> Unit ! SysInfoEr
 	.Ok(.())
 }
 
-fun TrimLineBounds(text: String, start: I64, end: I64) -> struct(I64, I64) {
-	var s = start
-	var e = end
-	for s < e && text.ByteAt(s).IsAsciiSpace() {
+@Inline
+fun ParseNonNegI64Slice(bs: Slice[U8], start: I64, end: I64, field: String) -> I64 ! SysInfoError {
+	if start >= end {
+		return .Err(SysInfoError.New(.Parse, "missing integer for " + field))
+	}
+	var acc: I64 = 0
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if b < b'0' || b > b'9' {
+			return .Err(SysInfoError.New(.Parse, "invalid integer for " + field))
+		}
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+			return .Err(SysInfoError.New(.Parse, "integer overflow or syntax error for " + field))
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Ok(acc)
+}
+
+@Inline
+fun ParseSizeToBytesSlice(bs: Slice[U8], valStart: I64, valEnd: I64, field: String) -> I64 ! SysInfoError {
+	var s = valStart
+	for s < valEnd && IsAsciiWs(bs[s]) {
 		s += 1
 	}
-	for e > s && text.ByteAt(e - 1).IsAsciiSpace() {
+	var numEnd = s
+	for numEnd < valEnd && !IsAsciiWs(bs[numEnd]) {
+		numEnd += 1
+	}
+	if s >= numEnd {
+		return .Err(SysInfoError.New(.Parse, "missing value for " + field))
+	}
+	let rawVal = try ParseNonNegI64Slice(bs, s, numEnd, field)
+	var us = numEnd
+	for us < valEnd && IsAsciiWs(bs[us]) {
+		us += 1
+	}
+	var ue = us
+	for ue < valEnd && !IsAsciiWs(bs[ue]) {
+		ue += 1
+	}
+	let ulen = ue - us
+	var mult: I64 = 1024
+	if ulen == 0 {
+		mult = 1024
+	} else if ulen == 2 && (bs[us] == b'k' || bs[us] == b'K') && (bs[us + 1] == b'B' || bs[us + 1] == b'b') {
+		mult = 1024
+	} else if ulen == 1 && (bs[us] == b'B' || bs[us] == b'b') {
+		mult = 1
+	} else if ulen == 2 && (bs[us] == b'M' || bs[us] == b'm') && bs[us + 1] == b'B' {
+		mult = 1048576
+	} else if ulen == 2 && (bs[us] == b'G' || bs[us] == b'g') && bs[us + 1] == b'B' {
+		mult = 1073741824
+	} else if ulen == 3 && bs[us + 1] == b'i' && bs[us + 2] == b'B' {
+		if bs[us] == b'K' {
+			mult = 1024
+		} else if bs[us] == b'M' {
+			mult = 1048576
+		} else if bs[us] == b'G' {
+			mult = 1073741824
+		} else {
+			return .Err(SysInfoError.New(.Parse, "unsupported unit for " + field))
+		}
+	} else {
+		return .Err(SysInfoError.New(.Parse, "unsupported unit for " + field))
+	}
+	match rawVal.CheckedMul(mult) {
+		.Some(v) => .Ok(v)
+		.None => .Err(SysInfoError.New(.Parse, "byte conversion overflow for " + field))
+	}
+}
+
+fun TrimLineBounds(text: String, start: I64, end: I64) -> struct(I64, I64) {
+	let bs = text.Bytes()
+	var s = start
+	var e = end
+	for s < e && IsAsciiWs(bs[s]) {
+		s += 1
+	}
+	for e > s && IsAsciiWs(bs[e - 1]) {
 		e -= 1
 	}
 	.(s, e)
 }
 
 fun NextToken(text: String, start: I64, end: I64) -> struct(I64, I64, I64) {
+	let bs = text.Bytes()
 	var s = start
-	for s < end && text.ByteAt(s).IsAsciiSpace() {
+	for s < end && IsAsciiWs(bs[s]) {
 		s += 1
 	}
 	var t = s
-	for t < end && !text.ByteAt(t).IsAsciiSpace() {
+	for t < end && !IsAsciiWs(bs[t]) {
 		t += 1
 	}
 	.(s, t, t)
 }
 
-fun FindColon(text: String, start: I64, end: I64) -> ?I64 {
-	var i = start
-	for i < end {
-		if text.ByteAt(i) == b':' {
-			return .Some(i)
-		}
-		i += 1
-	}
-	.None
-}
-
 fun FindNewline(text: String, start: I64, n: I64) -> I64 {
+	let bs = text.Bytes()
 	var i = start
 	for i < n {
-		if text.ByteAt(i) == b'\n' {
+		if bs[i] == b'\n' {
 			return i
 		}
 		i += 1
 	}
 	n
-}
-
-fun ParseNonNegI64(tok: String, field: String) -> I64 ! SysInfoError {
-	if tok.Len() == 0 {
-		return .Err(SysInfoError.New(.Parse, "missing integer for " + field))
-	}
-	// Reject leading '+' or '-' to enforce unsigned counter grammar.
-	let first = tok.ByteAt(0)
-	if first < b'0' || first > b'9' {
-		return .Err(SysInfoError.New(.Parse, "invalid integer for " + field))
-	}
-	match I64.Parse(tok) {
-		.Some(v) => {
-			if v < 0 {
-				return .Err(SysInfoError.New(.Parse, "negative integer for " + field))
-			}
-			.Ok(v)
-		}
-		.None => .Err(SysInfoError.New(.Parse, "integer overflow or syntax error for " + field))
-	}
-}
-
-fun ParseSizeToBytes(text: String, valStart: I64, valEnd: I64, field: String) -> I64 ! SysInfoError {
-	let t1 = NextToken(text, valStart, valEnd)
-	let numStart = t1.0
-	let numEnd = t1.1
-	if numStart >= numEnd {
-		return .Err(SysInfoError.New(.Parse, "missing value for " + field))
-	}
-	let rawVal = try ParseNonNegI64(text.Slice(numStart, numEnd), field)
-	let t2 = NextToken(text, t1.2, valEnd)
-	let unitStart = t2.0
-	let unitEnd = t2.1
-	if unitStart >= unitEnd {
-		return match rawVal.CheckedMul(1024) {
-			.Some(v) => .Ok(v)
-			.None => .Err(SysInfoError.New(.Parse, "byte conversion overflow for " + field))
-		}
-	}
-	let unit = text.Slice(unitStart, unitEnd)
-	let mult: I64 = if unit == "kB" || unit == "kb" || unit == "KB" || unit == "KiB" {
-		1024
-	} else if unit == "B" || unit == "b" {
-		1
-	} else if unit == "MB" || unit == "mB" || unit == "MiB" {
-		1048576
-	} else if unit == "GB" || unit == "gB" || unit == "GiB" {
-		1073741824
-	} else {
-		return .Err(SysInfoError.New(.Parse, "unsupported unit '" + unit + "' for " + field))
-	}
-	match rawVal.CheckedMul(mult) {
-		.Some(v) => .Ok(v)
-		.None => .Err(SysInfoError.New(.Parse, "byte conversion overflow for " + field))
-	}
 }
 
 fun ParseNonNegFiniteF64(tok: String, field: String) -> F64 ! SysInfoError {
@@ -149,7 +174,8 @@ fun SatAdd(a: I64, b: I64) -> I64 {
 /// from `MemFree + Buffers + Cached + SReclaimable`, clamped to `totalBytes`.
 pub fun ParseLinuxMemInfo(text: String) -> MemoryInfo ! SysInfoError {
 	try ValidateInput(text, MAX_MEMINFO_BYTES, "meminfo")
-	let n = text.Len()
+	let bs = text.Bytes()
+	let n = bs.Len()
 	var pos: I64 = 0
 	var hasTotal = false
 	var hasAvailable = false
@@ -163,42 +189,66 @@ pub fun ParseLinuxMemInfo(text: String) -> MemoryInfo ! SysInfoError {
 	var swapFree: I64 = 0
 
 	for pos < n {
-		let nl = FindNewline(text, pos, n)
-		var lineEnd = nl
-		if lineEnd > pos && text.ByteAt(lineEnd - 1) == b'\r' {
-			lineEnd -= 1
+		var nl = pos
+		for nl < n && bs[nl] != b'\n' {
+			nl += 1
 		}
-		let bounds = TrimLineBounds(text, pos, lineEnd)
+		let lineStart = pos
 		pos = nl + 1
-		if bounds.0 >= bounds.1 {
+		var ks = lineStart
+		for ks < nl && IsAsciiWs(bs[ks]) {
+			ks += 1
+		}
+		if ks >= nl {
 			continue
 		}
-		let colon = match FindColon(text, bounds.0, bounds.1) {
-			.Some(idx) => idx
-			.None => continue
+		let b0 = bs[ks]
+		if b0 != b'M' && b0 != b'B' && b0 != b'C' && b0 != b'S' {
+			continue
 		}
-		let kb = TrimLineBounds(text, bounds.0, colon)
-		let key = text.Slice(kb.0, kb.1)
+		var colon = ks + 1
+		for colon < nl && bs[colon] != b':' {
+			colon += 1
+		}
+		if colon >= nl {
+			continue
+		}
+		var ke = colon
+		for ke > ks && IsAsciiWs(bs[ke - 1]) {
+			ke -= 1
+		}
 		let valStart = colon + 1
-		let valEnd = bounds.1
-		if key == "MemTotal" {
-			totalBytes = try ParseSizeToBytes(text, valStart, valEnd, "MemTotal")
-			hasTotal = true
-		} else if key == "MemAvailable" {
-			availableBytes = try ParseSizeToBytes(text, valStart, valEnd, "MemAvailable")
-			hasAvailable = true
-		} else if key == "MemFree" {
-			memFree = try ParseSizeToBytes(text, valStart, valEnd, "MemFree")
-		} else if key == "Buffers" {
-			buffers = try ParseSizeToBytes(text, valStart, valEnd, "Buffers")
-		} else if key == "Cached" {
-			cached = try ParseSizeToBytes(text, valStart, valEnd, "Cached")
-		} else if key == "SReclaimable" {
-			reclaimable = try ParseSizeToBytes(text, valStart, valEnd, "SReclaimable")
-		} else if key == "SwapTotal" {
-			swapTotal = try ParseSizeToBytes(text, valStart, valEnd, "SwapTotal")
-		} else if key == "SwapFree" {
-			swapFree = try ParseSizeToBytes(text, valStart, valEnd, "SwapFree")
+		var valEnd = nl
+		if valEnd > valStart && bs[valEnd - 1] == b'\r' {
+			valEnd -= 1
+		}
+		let klen = ke - ks
+		if b0 == b'M' {
+			if klen == 8 && text.Slice(ks, ke) == "MemTotal" {
+				totalBytes = try ParseSizeToBytesSlice(bs, valStart, valEnd, "MemTotal")
+				hasTotal = true
+			} else if klen == 12 && text.Slice(ks, ke) == "MemAvailable" {
+				availableBytes = try ParseSizeToBytesSlice(bs, valStart, valEnd, "MemAvailable")
+				hasAvailable = true
+			} else if klen == 7 && text.Slice(ks, ke) == "MemFree" {
+				memFree = try ParseSizeToBytesSlice(bs, valStart, valEnd, "MemFree")
+			}
+		} else if b0 == b'B' {
+			if klen == 7 && text.Slice(ks, ke) == "Buffers" {
+				buffers = try ParseSizeToBytesSlice(bs, valStart, valEnd, "Buffers")
+			}
+		} else if b0 == b'C' {
+			if klen == 6 && text.Slice(ks, ke) == "Cached" {
+				cached = try ParseSizeToBytesSlice(bs, valStart, valEnd, "Cached")
+			}
+		} else if b0 == b'S' {
+			if klen == 12 && text.Slice(ks, ke) == "SReclaimable" {
+				reclaimable = try ParseSizeToBytesSlice(bs, valStart, valEnd, "SReclaimable")
+			} else if klen == 9 && text.Slice(ks, ke) == "SwapTotal" {
+				swapTotal = try ParseSizeToBytesSlice(bs, valStart, valEnd, "SwapTotal")
+			} else if klen == 8 && text.Slice(ks, ke) == "SwapFree" {
+				swapFree = try ParseSizeToBytesSlice(bs, valStart, valEnd, "SwapFree")
+			}
 		}
 	}
 
@@ -279,41 +329,69 @@ pub fun ParseLinuxLoadAvg(text: String) -> struct(F64, F64, F64) ! SysInfoError 
 /// Parses Linux `/proc/cpuinfo` text into `CpuInfo` (load averages default to `0.0`).
 pub fun ParseLinuxCpuInfo(text: String) -> CpuInfo ! SysInfoError {
 	try ValidateInput(text, MAX_CPUINFO_BYTES, "cpuinfo")
-	let n = text.Len()
+	let bs = text.Bytes()
+	let n = bs.Len()
 	var pos: I64 = 0
 	var cores: I64 = 0
 	var modelName = ""
 	var fallbackModel = ""
 
 	for pos < n {
-		let nl = FindNewline(text, pos, n)
-		var lineEnd = nl
-		if lineEnd > pos && text.ByteAt(lineEnd - 1) == b'\r' {
-			lineEnd -= 1
+		var nl = pos
+		for nl < n && bs[nl] != b'\n' {
+			nl += 1
 		}
-		let bounds = TrimLineBounds(text, pos, lineEnd)
+		let lineStart = pos
 		pos = nl + 1
-		if bounds.0 >= bounds.1 {
+		var ks = lineStart
+		for ks < nl && IsAsciiWs(bs[ks]) {
+			ks += 1
+		}
+		if ks >= nl {
 			continue
 		}
-		let colon = match FindColon(text, bounds.0, bounds.1) {
-			.Some(idx) => idx
-			.None => continue
+		let b0 = bs[ks]
+		if b0 != b'p' && !(b0 == b'm' && modelName.Len() == 0) &&
+				!((b0 == b'H' || b0 == b'M') && fallbackModel.Len() == 0) {
+			continue
 		}
-		let kb = TrimLineBounds(text, bounds.0, colon)
-		let key = text.Slice(kb.0, kb.1)
-		let vb = TrimLineBounds(text, colon + 1, bounds.1)
-		if key == "processor" {
-			let procVal = text.Slice(vb.0, vb.1)
-			_ = try ParseNonNegI64(procVal, "processor")
-			cores = match cores.CheckedAdd(1) {
-				.Some(v) => v
-				.None => return .Err(SysInfoError.New(.Parse, "cpuinfo core count overflow"))
+		var colon = ks + 1
+		for colon < nl && bs[colon] != b':' {
+			colon += 1
+		}
+		if colon >= nl {
+			continue
+		}
+		var ke = colon
+		for ke > ks && IsAsciiWs(bs[ke - 1]) {
+			ke -= 1
+		}
+		let klen = ke - ks
+		var vs = colon + 1
+		var ve = nl
+		for vs < ve && IsAsciiWs(bs[vs]) {
+			vs += 1
+		}
+		for ve > vs && IsAsciiWs(bs[ve - 1]) {
+			ve -= 1
+		}
+		if b0 == b'p' {
+			if klen == 9 && text.Slice(ks, ke) == "processor" {
+				_ = try ParseNonNegI64Slice(bs, vs, ve, "processor")
+				cores = match cores.CheckedAdd(1) {
+					.Some(v) => v
+					.None => return .Err(SysInfoError.New(.Parse, "cpuinfo core count overflow"))
+				}
 			}
-		} else if key == "model name" && modelName.Len() == 0 && vb.0 < vb.1 {
-			modelName = text.Slice(vb.0, vb.1)
-		} else if (key == "Hardware" || key == "Model") && fallbackModel.Len() == 0 && vb.0 < vb.1 {
-			fallbackModel = text.Slice(vb.0, vb.1)
+		} else if b0 == b'm' {
+			if klen == 10 && text.Slice(ks, ke) == "model name" && vs < ve {
+				modelName = text.Slice(vs, ve)
+			}
+		} else {
+			if ((klen == 8 && text.Slice(ks, ke) == "Hardware") || (klen == 5 && text.Slice(ks, ke) == "Model")) &&
+					vs < ve {
+				fallbackModel = text.Slice(vs, ve)
+			}
 		}
 	}
 
@@ -337,7 +415,8 @@ pub fun ParseLinuxCpuInfo(text: String) -> CpuInfo ! SysInfoError {
 /// Parses Linux `/proc/<pid>/status` text into `ProcessInfo`.
 pub fun ParseLinuxProcStatus(text: String) -> ProcessInfo ! SysInfoError {
 	try ValidateInput(text, MAX_PROC_STATUS_BYTES, "proc status")
-	let n = text.Len()
+	let bs = text.Bytes()
+	let n = bs.Len()
 	var pos: I64 = 0
 	var hasPid = false
 	var pid: I64 = 0
@@ -346,36 +425,73 @@ pub fun ParseLinuxProcStatus(text: String) -> ProcessInfo ! SysInfoError {
 	var threads: I64 = 0
 
 	for pos < n {
-		let nl = FindNewline(text, pos, n)
-		var lineEnd = nl
-		if lineEnd > pos && text.ByteAt(lineEnd - 1) == b'\r' {
-			lineEnd -= 1
+		var nl = pos
+		for nl < n && bs[nl] != b'\n' {
+			nl += 1
 		}
-		let bounds = TrimLineBounds(text, pos, lineEnd)
+		let lineStart = pos
 		pos = nl + 1
-		if bounds.0 >= bounds.1 {
+		var ks = lineStart
+		for ks < nl && IsAsciiWs(bs[ks]) {
+			ks += 1
+		}
+		if ks >= nl {
 			continue
 		}
-		let colon = match FindColon(text, bounds.0, bounds.1) {
-			.Some(idx) => idx
-			.None => continue
+		let b0 = bs[ks]
+		if b0 != b'N' && b0 != b'P' && b0 != b'V' && b0 != b'T' {
+			continue
 		}
-		let kb = TrimLineBounds(text, bounds.0, colon)
-		let key = text.Slice(kb.0, kb.1)
+		var colon = ks + 1
+		for colon < nl && bs[colon] != b':' {
+			colon += 1
+		}
+		if colon >= nl {
+			continue
+		}
+		var ke = colon
+		for ke > ks && IsAsciiWs(bs[ke - 1]) {
+			ke -= 1
+		}
 		let valStart = colon + 1
-		let valEnd = bounds.1
-		if key == "Name" {
-			let vb = TrimLineBounds(text, valStart, valEnd)
-			name = text.Slice(vb.0, vb.1)
-		} else if key == "Pid" {
-			let vb = TrimLineBounds(text, valStart, valEnd)
-			pid = try ParseNonNegI64(text.Slice(vb.0, vb.1), "Pid")
+		var valEnd = nl
+		if valEnd > valStart && bs[valEnd - 1] == b'\r' {
+			valEnd -= 1
+		}
+		let klen = ke - ks
+		if b0 == b'N' && klen == 4 && text.Slice(ks, ke) == "Name" {
+			var vs = valStart
+			var ve = valEnd
+			for vs < ve && IsAsciiWs(bs[vs]) {
+				vs += 1
+			}
+			for ve > vs && IsAsciiWs(bs[ve - 1]) {
+				ve -= 1
+			}
+			name = text.Slice(vs, ve)
+		} else if b0 == b'P' && klen == 3 && text.Slice(ks, ke) == "Pid" {
+			var vs = valStart
+			var ve = valEnd
+			for vs < ve && IsAsciiWs(bs[vs]) {
+				vs += 1
+			}
+			for ve > vs && IsAsciiWs(bs[ve - 1]) {
+				ve -= 1
+			}
+			pid = try ParseNonNegI64Slice(bs, vs, ve, "Pid")
 			hasPid = true
-		} else if key == "VmRSS" {
-			rssBytes = try ParseSizeToBytes(text, valStart, valEnd, "VmRSS")
-		} else if key == "Threads" {
-			let vb = TrimLineBounds(text, valStart, valEnd)
-			threads = try ParseNonNegI64(text.Slice(vb.0, vb.1), "Threads")
+		} else if b0 == b'V' && klen == 5 && text.Slice(ks, ke) == "VmRSS" {
+			rssBytes = try ParseSizeToBytesSlice(bs, valStart, valEnd, "VmRSS")
+		} else if b0 == b'T' && klen == 7 && text.Slice(ks, ke) == "Threads" {
+			var vs = valStart
+			var ve = valEnd
+			for vs < ve && IsAsciiWs(bs[vs]) {
+				vs += 1
+			}
+			for ve > vs && IsAsciiWs(bs[ve - 1]) {
+				ve -= 1
+			}
+			threads = try ParseNonNegI64Slice(bs, vs, ve, "Threads")
 		}
 	}
 
