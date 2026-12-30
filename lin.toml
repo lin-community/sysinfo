@@ -1,7 +1,7 @@
 [package]
 name = "sysinfo"
-version = "0.1.4"
-lin = ">=0.22.0-rc.1"
+version = "0.2.0"
+lin = ">=0.22.0-rc.2"
 entry = "src"
 description = "Zero-dependency pure-Lin cross-platform system info library with Linux /proc, macOS sysctl/vm_stat/ps, and Windows CIM collectors."
 description_zh = "零依赖纯 Lin 跨平台系统监控库，支持 Linux /proc、macOS sysctl/vm_stat/ps 与 Windows CIM 真实采集。"

@@ -5,3 +5,11 @@
 fun CollectNativeSnapshot() -> SystemSnapshot {
 	SystemSnapshot.Empty()
 }
+
+fun ProbeHostVirtCapsNative() -> HostVirtCaps {
+	HostVirtCaps.Empty()
+}
+
+fun ProbeCgroupV2Native() -> CgroupV2Info {
+	CgroupV2Info.Empty()
+}

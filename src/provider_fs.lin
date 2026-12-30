@@ -378,3 +378,153 @@ fun CollectNativeSnapshot() -> SystemSnapshot {
 	snap.host.hostname = EnvHostnameFallback()
 	snap
 }
+
+fun CanOpenFileWith(path: String, opts: fs.OpenConfig) -> Bool {
+	match fs.File.OpenWith(path, opts) {
+		.Ok(handle) => {
+			var f = handle
+			f.Close()
+			true
+		}
+		.Err(_) => false
+	}
+}
+
+fun ProbeHostVirtCapsNative() -> HostVirtCaps {
+	var caps = HostVirtCaps.Empty()
+	caps.os = os.HostOs()
+	caps.arch = os.HostArch()
+	if BuildTarget.OS != .Linux {
+		return caps
+	}
+
+	if fs.Exists("/dev/kvm") {
+		caps.kvmPresent = true
+		caps.kvmReadable = CanOpenFileWith("/dev/kvm", .{ read: true })
+		caps.kvmWritable = CanOpenFileWith("/dev/kvm", .{ read: true; write: true })
+	}
+	caps.udmabufPresent = fs.Exists("/dev/udmabuf")
+	caps.zramPresent = fs.Exists("/dev/zram0")
+
+	match ReadFileBounded("/proc/cpuinfo", MAX_CPUINFO_BYTES) {
+		.Ok(raw) => {
+			let f = ParseCpuInfoFlags(raw)
+			caps.cpuVmx = f.vmx
+			caps.cpuSvm = f.svm
+			caps.cpuAvic = f.avic
+			caps.cpuApicv = f.apicv
+			caps.cpuAvx2 = f.avx2
+			caps.cpuAvx512f = f.avx512f
+			caps.cpuNeon = f.neon
+		}
+		.Err(_) => {}
+	}
+
+	match ReadFileBounded("/sys/kernel/mm/ksm/run", MAX_SYSFS_BYTES) {
+		.Ok(raw) => {
+			caps.ksmEnabled = ParseFlagEnabledText(raw)
+		}
+		.Err(_) => {}
+	}
+
+	match ReadFileBounded("/sys/kernel/mm/transparent_hugepage/enabled", MAX_SYSFS_BYTES) {
+		.Ok(raw) => {
+			caps.thpMode = ParseThpModeText(raw)
+		}
+		.Err(_) => {}
+	}
+
+	match ReadFileBounded("/sys/kernel/mm/lru_gen/enabled", MAX_SYSFS_BYTES) {
+		.Ok(raw) => {
+			let t = raw.Trim()
+			caps.mglruEnabled = t.Len() > 0 && t != "0" && t != "0x0000"
+		}
+		.Err(_) => {}
+	}
+
+	match ReadFileBounded("/proc/sys/kernel/io_uring_disabled", MAX_SYSFS_BYTES) {
+		.Ok(raw) => {
+			let t = raw.Trim()
+			caps.ioUringDisabled = t.Len() > 0 && t != "0"
+		}
+		.Err(_) => {}
+	}
+
+	match ReadFileBounded("/proc/mounts", MAX_MOUNTS_BYTES) {
+		.Ok(raw) => {
+			let mounts = ParseProcMounts(raw)
+			caps.rootFsType = FsTypeForPath(mounts, "/")
+		}
+		.Err(_) => {}
+	}
+
+	let icdDir = "/usr/share/vulkan/icd.d"
+	match fs.ListEntries(icdDir) {
+		.Ok(entries) => {
+			var i: I64 = 0
+			for i < entries.Len() {
+				let name = entries[i]
+				if name.EndsWith(".json") {
+					let fullPath = icdDir + "/" + name
+					match ReadFileBounded(fullPath, MAX_VULKAN_ICD_BYTES) {
+						.Ok(raw) => {
+							let info = ParseVulkanIcdJson(fullPath, raw)
+							if info.isSoftware {
+								caps.hasSoftwareVulkan = true
+							} else {
+								caps.hasHardwareVulkan = true
+							}
+							caps.vulkanIcds.Push(info)
+						}
+						.Err(_) => {}
+					}
+				}
+				i += 1
+			}
+		}
+		.Err(_) => {}
+	}
+
+	caps
+}
+
+fun ProbeCgroupV2Native() -> CgroupV2Info {
+	if BuildTarget.OS != .Linux {
+		return CgroupV2Info.Empty()
+	}
+	let ctrlPath = "/sys/fs/cgroup/cgroup.controllers"
+	var info = CgroupV2Info.Empty()
+	if !fs.Exists(ctrlPath) {
+		return info
+	}
+	match ReadFileBounded(ctrlPath, MAX_CGROUP_BYTES) {
+		.Ok(raw) => {
+			info = ParseCgroupV2Controllers(raw)
+		}
+		.Err(_) => {}
+	}
+	info.mounted = true
+	if fs.Exists("/sys/fs/cgroup/cgroup.freeze") {
+		info.hasFreeze = true
+	} else {
+		match ReadFileBounded("/proc/self/cgroup", MAX_CGROUP_BYTES) {
+			.Ok(raw) => {
+				let lines = SplitLinesRaw(raw)
+				var i: I64 = 0
+				for i < lines.Len() {
+					let line = lines[i].Trim()
+					if line.StartsWith("0::") {
+						let rel = line.Slice(3, line.Len())
+						if rel.Len() > 0 && fs.Exists("/sys/fs/cgroup" + rel + "/cgroup.freeze") {
+							info.hasFreeze = true
+							break
+						}
+					}
+					i += 1
+				}
+			}
+			.Err(_) => {}
+		}
+	}
+	info
+}

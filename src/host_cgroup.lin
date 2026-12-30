@@ -1,0 +1,86 @@
+//! Pure Sans-IO Linux cgroup v2 controller parser and safe host probe.
+
+/// Maximum accepted byte length for cgroup v2 control files.
+pub const MAX_CGROUP_BYTES: I64 = 4096
+
+/// Cgroup v2 mount status and key controller capabilities.
+pub struct CgroupV2Info {
+	pub mounted: Bool
+	pub controllers: List[String]
+	pub hasFreeze: Bool
+	pub hasMemory: Bool
+	pub hasCpu: Bool
+	pub hasPids: Bool
+}
+
+def CgroupV2Info {
+	/// Returns an empty `CgroupV2Info` representing an unmounted or unavailable cgroup v2 hierarchy.
+	pub fun Empty() -> CgroupV2Info {
+		CgroupV2Info{
+			mounted: false
+			controllers: List[String].New()
+			hasFreeze: false
+			hasMemory: false
+			hasCpu: false
+			hasPids: false
+		}
+	}
+}
+
+/// Parses whitespace-separated tokens from `cgroup.controllers` into `CgroupV2Info`.
+///
+/// Sets `mounted = true` when at least one controller token is present. `hasFreeze` is `true`
+/// when `freeze`, `freezer`, or `cgroup.freeze` appears in `text`; live probing via
+/// `ProbeCgroupV2()` additionally checks for the actual `cgroup.freeze` control file on Linux.
+pub fun ParseCgroupV2Controllers(text: String) -> CgroupV2Info {
+	var info = CgroupV2Info.Empty()
+	let bs = text.Bytes()
+	let n = bs.Len()
+	if n == 0 || n > MAX_CGROUP_BYTES {
+		return info
+	}
+	var pos: I64 = 0
+	for pos < n {
+		for pos < n && VirtIsWs(bs[pos]) {
+			pos += 1
+		}
+		var end = pos
+		for end < n && !VirtIsWs(bs[end]) {
+			end += 1
+		}
+		if pos < end {
+			let tok = text.Slice(pos, end)
+			var dup = false
+			var i: I64 = 0
+			for i < info.controllers.Len() {
+				if info.controllers[i] == tok {
+					dup = true
+					break
+				}
+				i += 1
+			}
+			if !dup {
+				info.controllers.Push(tok)
+			}
+			if tok == "memory" {
+				info.hasMemory = true
+			} else if tok == "cpu" {
+				info.hasCpu = true
+			} else if tok == "pids" {
+				info.hasPids = true
+			} else if tok == "freeze" || tok == "freezer" || tok == "cgroup.freeze" {
+				info.hasFreeze = true
+			}
+		}
+		pos = end
+	}
+	info.mounted = info.controllers.Len() > 0
+	info
+}
+
+/// Probes live cgroup v2 mount status and controllers on Linux hosts.
+///
+/// On non-Linux hosts or targets without filesystem APIs, returns `CgroupV2Info.Empty()`.
+pub fun ProbeCgroupV2() -> CgroupV2Info {
+	ProbeCgroupV2Native()
+}

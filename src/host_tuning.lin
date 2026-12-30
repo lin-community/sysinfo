@@ -1,0 +1,245 @@
+//! Pure Sans-IO host virtualization tuning evaluator.
+
+fun AddTuningCheck(
+	checks: List[HostTuningCheck],
+	name: String,
+	status: String,
+	detail: String,
+	recommendation: String,
+) {
+	checks.Push(HostTuningCheck{
+		name: name
+		status: status
+		detail: detail
+		recommendation: recommendation
+	})
+}
+
+/// Evaluates host virtualization readiness and kernel tuning from `HostVirtCaps`.
+pub fun EvaluateHostTuning(caps: HostVirtCaps) -> HostTuningReport {
+	let checks = List[HostTuningCheck].New()
+	let isLinux = caps.os == "linux"
+	let isArm64 = caps.arch == "aarch64" || caps.arch == "arm64"
+
+	// 1. KVM device access
+	if !isLinux {
+		AddTuningCheck(checks, "kvm_device", "na", "KVM device probe applies only to Linux hosts", "")
+	} else if caps.kvmPresent && caps.kvmReadable && caps.kvmWritable {
+		AddTuningCheck(checks, "kvm_device", "ok", "/dev/kvm is present, readable, and writable", "")
+	} else if caps.kvmPresent {
+		AddTuningCheck(
+			checks,
+			"kvm_device",
+			"warn",
+			"/dev/kvm is present but lacks read/write permissions",
+			"Grant read/write access via the kvm group or udev rule",
+		)
+	} else {
+		AddTuningCheck(
+			checks,
+			"kvm_device",
+			"missing",
+			"/dev/kvm is not present",
+			"Enable VT-x/AMD-V in firmware and load the kvm kernel module",
+		)
+	}
+
+	// 2. CPU virtualization extensions
+	if !isLinux {
+		AddTuningCheck(checks, "cpu_virt", "na", "CPU /proc/cpuinfo flag check applies only to Linux hosts", "")
+	} else if caps.cpuVmx || caps.cpuSvm {
+		let ext = if caps.cpuVmx { "vmx" } else { "svm" }
+		AddTuningCheck(checks, "cpu_virt", "ok", "Hardware virtualization flag detected: " + ext, "")
+	} else if isArm64 {
+		AddTuningCheck(
+			checks,
+			"cpu_virt",
+			"na",
+			"ARM64 hosts expose virtualization via EL2 rather than cpuinfo vmx/svm",
+			"",
+		)
+	} else {
+		AddTuningCheck(
+			checks,
+			"cpu_virt",
+			"missing",
+			"Neither vmx nor svm flag found in /proc/cpuinfo",
+			"Enable hardware virtualization extensions in BIOS/UEFI or hypervisor",
+		)
+	}
+
+	// 3. udmabuf zero-copy buffer sharing
+	if !isLinux {
+		AddTuningCheck(checks, "udmabuf", "na", "udmabuf applies only to Linux hosts", "")
+	} else if caps.udmabufPresent {
+		AddTuningCheck(checks, "udmabuf", "ok", "/dev/udmabuf is available", "")
+	} else {
+		AddTuningCheck(
+			checks,
+			"udmabuf",
+			"warn",
+			"/dev/udmabuf is not present",
+			"Load the udmabuf kernel module for zero-copy guest/host buffer sharing",
+		)
+	}
+
+	// 4. KSM memory deduplication
+	if !isLinux {
+		AddTuningCheck(checks, "ksm", "na", "KSM applies only to Linux hosts", "")
+	} else if caps.ksmEnabled {
+		AddTuningCheck(checks, "ksm", "ok", "Kernel Samepage Merging is enabled", "")
+	} else {
+		AddTuningCheck(
+			checks,
+			"ksm",
+			"warn",
+			"Kernel Samepage Merging is disabled",
+			"Enable /sys/kernel/mm/ksm/run for dense multi-VM memory sharing",
+		)
+	}
+
+	// 5. Transparent Huge Pages
+	if !isLinux {
+		AddTuningCheck(checks, "thp", "na", "THP applies only to Linux hosts", "")
+	} else if caps.thpMode == "madvise" || caps.thpMode == "always" {
+		AddTuningCheck(checks, "thp", "ok", "Transparent Huge Pages mode is " + caps.thpMode, "")
+	} else if caps.thpMode == "never" {
+		AddTuningCheck(
+			checks,
+			"thp",
+			"warn",
+			"Transparent Huge Pages mode is never",
+			"Set /sys/kernel/mm/transparent_hugepage/enabled to madvise",
+		)
+	} else {
+		AddTuningCheck(
+			checks,
+			"thp",
+			"missing",
+			"Transparent Huge Pages mode could not be determined",
+			"Verify kernel THP support under /sys/kernel/mm/transparent_hugepage",
+		)
+	}
+
+	// 6. zram
+	if !isLinux {
+		AddTuningCheck(checks, "zram", "na", "zram applies only to Linux hosts", "")
+	} else if caps.zramPresent {
+		AddTuningCheck(checks, "zram", "ok", "zram block device is present", "")
+	} else {
+		AddTuningCheck(
+			checks,
+			"zram",
+			"warn",
+			"No zram device detected",
+			"Configure zram swap to improve memory headroom under burst load",
+		)
+	}
+
+	// 7. MGLRU
+	if !isLinux {
+		AddTuningCheck(checks, "mglru", "na", "MGLRU applies only to Linux hosts", "")
+	} else if caps.mglruEnabled {
+		AddTuningCheck(checks, "mglru", "ok", "Multi-Gen LRU is enabled", "")
+	} else {
+		AddTuningCheck(
+			checks,
+			"mglru",
+			"warn",
+			"Multi-Gen LRU is disabled or unavailable",
+			"Enable CONFIG_LRU_GEN and /sys/kernel/mm/lru_gen/enabled on Linux 6.1+",
+		)
+	}
+
+	// 8. io_uring
+	if !isLinux {
+		AddTuningCheck(checks, "io_uring", "na", "io_uring sysctl applies only to Linux hosts", "")
+	} else if !caps.ioUringDisabled {
+		AddTuningCheck(checks, "io_uring", "ok", "io_uring is permitted by kernel policy", "")
+	} else {
+		AddTuningCheck(
+			checks,
+			"io_uring",
+			"warn",
+			"kernel.io_uring_disabled is non-zero",
+			"Set sysctl kernel.io_uring_disabled=0 if async io_uring I/O is desired",
+		)
+	}
+
+	// 9. Root filesystem
+	if !isLinux || caps.rootFsType.Len() == 0 {
+		AddTuningCheck(checks, "root_fs", "na", "Root filesystem type unavailable", "")
+	} else if caps.rootFsType == "btrfs" || caps.rootFsType == "xfs" || caps.rootFsType == "zfs" {
+		AddTuningCheck(
+			checks,
+			"root_fs",
+			"ok",
+			"Root filesystem is " + caps.rootFsType + " (supports CoW/reflink workflows)",
+			"",
+		)
+	} else if caps.rootFsType == "ext4" {
+		AddTuningCheck(checks, "root_fs", "ok", "Root filesystem is ext4", "")
+	} else {
+		AddTuningCheck(
+			checks,
+			"root_fs",
+			"warn",
+			"Root filesystem is " + caps.rootFsType,
+			"Consider ext4, xfs, or btrfs for VM image storage",
+		)
+	}
+
+	// 10. Vulkan ICDs
+	if !isLinux {
+		AddTuningCheck(checks, "vulkan", "na", "Vulkan ICD directory probe applies only to Linux hosts", "")
+	} else if caps.hasHardwareVulkan {
+		AddTuningCheck(checks, "vulkan", "ok", "Hardware Vulkan ICD detected", "")
+	} else if caps.hasSoftwareVulkan {
+		AddTuningCheck(
+			checks,
+			"vulkan",
+			"warn",
+			"Only software Vulkan ICD detected (e.g. SwiftShader/lavapipe)",
+			"Install a hardware GPU Vulkan driver for accelerated rendering",
+		)
+	} else {
+		AddTuningCheck(
+			checks,
+			"vulkan",
+			"missing",
+			"No Vulkan ICD manifests found under /usr/share/vulkan/icd.d",
+			"Install Vulkan drivers if GPU/rendering passthrough is needed",
+		)
+	}
+
+	var applicable: I64 = 0
+	var points: I64 = 0
+	var i: I64 = 0
+	for i < checks.Len() {
+		let st = checks[i].status
+		if st == "ok" {
+			applicable += 1
+			points += 100
+		} else if st == "warn" {
+			applicable += 1
+			points += 50
+		} else if st == "missing" {
+			applicable += 1
+		}
+		i += 1
+	}
+	let score = if applicable > 0 {
+		points / applicable
+	} else {
+		0
+	}
+	let kvmReady = isLinux && caps.kvmPresent && caps.kvmReadable && caps.kvmWritable &&
+		(caps.cpuVmx || caps.cpuSvm || isArm64)
+
+	HostTuningReport{
+		caps: caps
+		checks: checks
+		kvmReady: kvmReady
+		score: score
+	}
+}

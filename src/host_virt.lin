@@ -1,0 +1,474 @@
+//! Pure Sans-IO host virtualization, filesystem, Vulkan ICD, and tuning evaluation APIs.
+//!
+//! All parsers and evaluators work identically across all build targets including `wasm32` and `js`.
+
+import std.json
+
+/// Maximum accepted byte length for `/proc/mounts` input.
+pub const MAX_MOUNTS_BYTES: I64 = 524288
+/// Maximum accepted byte length for a Vulkan ICD manifest JSON file.
+pub const MAX_VULKAN_ICD_BYTES: I64 = 65536
+/// Maximum accepted byte length for single-value `/sys` or sysctl text files.
+pub const MAX_SYSFS_BYTES: I64 = 4096
+
+/// Parsed CPU virtualization and SIMD flags from Linux `/proc/cpuinfo`.
+pub struct CpuVirtFlags {
+	pub vmx: Bool
+	pub svm: Bool
+	pub avic: Bool
+	pub apicv: Bool
+	pub avx2: Bool
+	pub avx512f: Bool
+	pub neon: Bool
+}
+
+def CpuVirtFlags {
+	/// Returns a `CpuVirtFlags` struct with all flags set to `false`.
+	pub fun Empty() -> CpuVirtFlags {
+		CpuVirtFlags{
+			vmx: false
+			svm: false
+			avic: false
+			apicv: false
+			avx2: false
+			avx512f: false
+			neon: false
+		}
+	}
+}
+
+/// Parsed Vulkan Installable Client Driver (ICD) manifest entry.
+pub struct VulkanIcdInfo {
+	pub path: String
+	pub apiVersion: String
+	pub libraryPath: String
+	pub isSoftware: Bool
+}
+
+/// Host virtualization, memory tuning, filesystem, and Vulkan ICD capabilities.
+pub struct HostVirtCaps {
+	pub os: String
+	pub arch: String
+	pub kvmPresent: Bool
+	pub kvmReadable: Bool
+	pub kvmWritable: Bool
+	pub udmabufPresent: Bool
+	pub cpuVmx: Bool
+	pub cpuSvm: Bool
+	pub cpuAvic: Bool
+	pub cpuApicv: Bool
+	pub cpuAvx2: Bool
+	pub cpuAvx512f: Bool
+	pub cpuNeon: Bool
+	pub ksmEnabled: Bool
+	pub thpMode: String
+	pub zramPresent: Bool
+	pub mglruEnabled: Bool
+	pub ioUringDisabled: Bool
+	pub rootFsType: String
+	pub vulkanIcds: List[VulkanIcdInfo]
+	pub hasHardwareVulkan: Bool
+	pub hasSoftwareVulkan: Bool
+}
+
+def HostVirtCaps {
+	/// Returns a zeroed `HostVirtCaps` with empty strings, `false` flags, and no ICDs.
+	pub fun Empty() -> HostVirtCaps {
+		HostVirtCaps{
+			os: ""
+			arch: ""
+			kvmPresent: false
+			kvmReadable: false
+			kvmWritable: false
+			udmabufPresent: false
+			cpuVmx: false
+			cpuSvm: false
+			cpuAvic: false
+			cpuApicv: false
+			cpuAvx2: false
+			cpuAvx512f: false
+			cpuNeon: false
+			ksmEnabled: false
+			thpMode: ""
+			zramPresent: false
+			mglruEnabled: false
+			ioUringDisabled: false
+			rootFsType: ""
+			vulkanIcds: List[VulkanIcdInfo].New()
+			hasHardwareVulkan: false
+			hasSoftwareVulkan: false
+		}
+	}
+}
+
+/// Individual host virtualization or tuning assessment check.
+pub struct HostTuningCheck {
+	pub name: String
+	pub status: String
+	pub detail: String
+	pub recommendation: String
+}
+
+/// Aggregated host virtualization readiness and tuning score report.
+pub struct HostTuningReport {
+	pub caps: HostVirtCaps
+	pub checks: List[HostTuningCheck]
+	pub kvmReady: Bool
+	pub score: I64
+}
+
+fun VirtAsciiLower(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var changed = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b >= b'A' && b <= b'Z' {
+			changed = true
+			break
+		}
+		i += 1
+	}
+	if !changed {
+		return s
+	}
+	let out = List[U8].WithCapacity(n)
+	i = 0
+	for i < n {
+		let b = bs[i]
+		if b >= b'A' && b <= b'Z' {
+			out.Push(b + 32u8)
+		} else {
+			out.Push(b)
+		}
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun VirtIsWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fun UnescapeMountField(raw: String) -> String {
+	let bs = raw.Bytes()
+	let n = bs.Len()
+	var hasBackslash = false
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b'\\' {
+			hasBackslash = true
+			break
+		}
+		i += 1
+	}
+	if !hasBackslash {
+		return raw
+	}
+	let out = List[U8].WithCapacity(n)
+	i = 0
+	for i < n {
+		if bs[i] == b'\\' && i + 3 < n {
+			let d1 = bs[i + 1]
+			let d2 = bs[i + 2]
+			let d3 = bs[i + 3]
+			if d1 >= b'0' && d1 <= b'3' && d2 >= b'0' && d2 <= b'7' && d3 >= b'0' && d3 <= b'7' {
+				let val = (d1 - b'0') as I64 * 64 + (d2 - b'0') as I64 * 8 + (d3 - b'0') as I64
+				out.Push(val as U8)
+				i += 4
+				continue
+			}
+		}
+		out.Push(bs[i])
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun VirtContainsSubstr(haystack: String, needle: String) -> Bool {
+	let hLen = haystack.Len()
+	let nLen = needle.Len()
+	if nLen == 0 {
+		return true
+	}
+	if nLen > hLen {
+		return false
+	}
+	let hb = haystack.Bytes()
+	let nb = needle.Bytes()
+	let limit = hLen - nLen
+	var i: I64 = 0
+	for i <= limit {
+		var j: I64 = 0
+		var matched = true
+		for j < nLen {
+			if hb[i + j] != nb[j] {
+				matched = false
+				break
+			}
+			j += 1
+		}
+		if matched {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Parses CPU virtualization and SIMD flags from Linux `/proc/cpuinfo` text.
+///
+/// Inspects both x86_64 `flags` lines and ARM64 `Features` lines (`asimd` maps to `neon`).
+pub fun ParseCpuInfoFlags(text: String) -> CpuVirtFlags {
+	var flags = CpuVirtFlags.Empty()
+	let bs = text.Bytes()
+	let n = bs.Len()
+	var pos: I64 = 0
+	for pos < n {
+		var nl = pos
+		for nl < n && bs[nl] != b'\n' {
+			nl += 1
+		}
+		let lineStart = pos
+		pos = nl + 1
+		var ks = lineStart
+		for ks < nl && VirtIsWs(bs[ks]) {
+			ks += 1
+		}
+		if ks >= nl {
+			continue
+		}
+		var colon = ks
+		for colon < nl && bs[colon] != b':' {
+			colon += 1
+		}
+		if colon >= nl {
+			continue
+		}
+		var ke = colon
+		for ke > ks && VirtIsWs(bs[ke - 1]) {
+			ke -= 1
+		}
+		let key = VirtAsciiLower(text.Slice(ks, ke))
+		if key != "flags" && key != "features" {
+			continue
+		}
+		var tp = colon + 1
+		for tp < nl {
+			for tp < nl && VirtIsWs(bs[tp]) {
+				tp += 1
+			}
+			var te = tp
+			for te < nl && !VirtIsWs(bs[te]) {
+				te += 1
+			}
+			if tp < te {
+				let tok = VirtAsciiLower(text.Slice(tp, te))
+				if tok == "vmx" {
+					flags.vmx = true
+				} else if tok == "svm" {
+					flags.svm = true
+				} else if tok == "avic" {
+					flags.avic = true
+				} else if tok == "apicv" {
+					flags.apicv = true
+				} else if tok == "avx2" {
+					flags.avx2 = true
+				} else if tok == "avx512f" {
+					flags.avx512f = true
+				} else if tok == "neon" || tok == "asimd" {
+					flags.neon = true
+				}
+			}
+			tp = te
+		}
+	}
+	flags
+}
+
+/// Parses Linux `/proc/mounts` text into a `mountPoint -> fsType` map.
+///
+/// Decodes standard kernel octal escapes (`\040`, `\011`, `\012`, `\134`) in mount paths.
+pub fun ParseProcMounts(text: String) -> Map[String, String] {
+	let mounts = Map[String, String].New()
+	let bs = text.Bytes()
+	let n = bs.Len()
+	if n > MAX_MOUNTS_BYTES {
+		return mounts
+	}
+	var pos: I64 = 0
+	for pos < n {
+		var nl = pos
+		for nl < n && bs[nl] != b'\n' {
+			nl += 1
+		}
+		var lineStart = pos
+		let lineEnd = nl
+		pos = nl + 1
+		for lineStart < lineEnd && VirtIsWs(bs[lineStart]) {
+			lineStart += 1
+		}
+		if lineStart >= lineEnd || bs[lineStart] == b'#' {
+			continue
+		}
+		// Field 1: device
+		var p = lineStart
+		for p < lineEnd && !VirtIsWs(bs[p]) {
+			p += 1
+		}
+		// Field 2: mountpoint
+		for p < lineEnd && VirtIsWs(bs[p]) {
+			p += 1
+		}
+		let mpStart = p
+		for p < lineEnd && !VirtIsWs(bs[p]) {
+			p += 1
+		}
+		let mpEnd = p
+		// Field 3: fstype
+		for p < lineEnd && VirtIsWs(bs[p]) {
+			p += 1
+		}
+		let fsStart = p
+		for p < lineEnd && !VirtIsWs(bs[p]) {
+			p += 1
+		}
+		let fsEnd = p
+		if mpStart < mpEnd && fsStart < fsEnd {
+			let mp = UnescapeMountField(text.Slice(mpStart, mpEnd))
+			let fsType = text.Slice(fsStart, fsEnd)
+			mounts.Set(mp, fsType)
+		}
+	}
+	mounts
+}
+
+/// Returns the filesystem type for `targetPath` using longest-prefix mount matching.
+///
+/// Respects path segment boundaries so `/mnt/data` does not match `/mnt/data2`.
+pub fun FsTypeForPath(mounts: Map[String, String], targetPath: String) -> String {
+	if targetPath.Len() == 0 {
+		return ""
+	}
+	var norm = targetPath
+	for norm.Len() > 1 && norm.ByteAt(norm.Len() - 1) == b'/' {
+		norm = norm.Slice(0, norm.Len() - 1)
+	}
+	var bestLen: I64 = -1
+	var bestFs = ""
+	for mp, fsType in mounts {
+		let mLen = mp.Len()
+		if mLen == 0 {
+			continue
+		}
+		var matches = false
+		if mp == norm {
+			matches = true
+		} else if mp == "/" && norm.StartsWith("/") {
+			matches = true
+		} else if norm.Len() > mLen && norm.StartsWith(mp) && norm.ByteAt(mLen) == b'/' {
+			matches = true
+		}
+		if matches && mLen > bestLen {
+			bestLen = mLen
+			bestFs = fsType
+		}
+	}
+	bestFs
+}
+
+fun IsSoftwareVulkanIcd(path: String, libraryPath: String) -> Bool {
+	let lp = VirtAsciiLower(path)
+	let ll = VirtAsciiLower(libraryPath)
+	let markers: Array[String, 7] = [
+		"swiftshader", "lavapipe", "libvulkan_lvp", "lvp_icd", "llvmpipe", "softpipe", "swrast",
+	]
+	var i: I64 = 0
+	for i < markers.Len() {
+		let m = markers[i]
+		if VirtContainsSubstr(lp, m) || VirtContainsSubstr(ll, m) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Parses a Vulkan ICD JSON manifest into `VulkanIcdInfo`.
+///
+/// Malformed or oversized manifests return empty `apiVersion`/`libraryPath` with `isSoftware`
+/// still classified from `path`.
+pub fun ParseVulkanIcdJson(path: String, text: String) -> VulkanIcdInfo {
+	var apiVersion = ""
+	var libraryPath = ""
+	if text.Len() > 0 && text.Len() <= MAX_VULKAN_ICD_BYTES {
+		match json.Parse(text) {
+			.Ok(val) => {
+				match val {
+					.Obj(root) => {
+						if let .Some(icdVal) = root.Get("ICD") {
+							match icdVal {
+								.Obj(icd) => {
+									if let .Some(apiVal) = icd.Get("api_version") {
+										match apiVal {
+											.Str(s) => {
+												apiVersion = s
+											}
+											_ => {}
+										}
+									}
+									if let .Some(libVal) = icd.Get("library_path") {
+										match libVal {
+											.Str(s) => {
+												libraryPath = s
+											}
+											_ => {}
+										}
+									}
+								}
+								_ => {}
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+			.Err(_) => {}
+		}
+	}
+	VulkanIcdInfo{
+		path: path
+		apiVersion: apiVersion
+		libraryPath: libraryPath
+		isSoftware: IsSoftwareVulkanIcd(path, libraryPath)
+	}
+}
+
+fun ParseThpModeText(text: String) -> String {
+	let bs = text.Bytes()
+	let n = bs.Len()
+	var openIdx: I64 = -1
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b'[' {
+			openIdx = i + 1
+		} else if bs[i] == b']' && openIdx >= 0 {
+			return text.Slice(openIdx, i).Trim()
+		}
+		i += 1
+	}
+	""
+}
+
+fun ParseFlagEnabledText(text: String) -> Bool {
+	let t = text.Trim()
+	t == "1" || t == "Y" || t == "y"
+}
+
+/// Probes live host virtualization, kernel tuning, filesystem, and Vulkan ICD capabilities.
+///
+/// On non-Linux hosts or targets without filesystem APIs, returns safe non-failing defaults.
+pub fun ProbeHostVirtCaps() -> HostVirtCaps {
+	ProbeHostVirtCapsNative()
+}

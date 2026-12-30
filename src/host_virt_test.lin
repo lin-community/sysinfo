@@ -1,0 +1,265 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.os
+import std.testing
+
+const SAMPLE_CPUINFO_VIRT_INTEL: String = """
+	processor	: 0
+	vendor_id	: GenuineIntel
+	model name	: Intel(R) Core(TM) i7-13700K
+	flags		: fpu vme de pse tsc msr pae mce vmx apicv avx2 avx512f sse4_2
+
+	"""
+
+const SAMPLE_CPUINFO_VIRT_AMD: String = """
+	processor	: 0
+	vendor_id	: AuthenticAMD
+	model name	: AMD EPYC 7763
+	flags		: fpu vme de pse svm avic avx2 xsave
+
+	"""
+
+const SAMPLE_CPUINFO_VIRT_ARM64: String = """
+	processor	: 0
+	BogoMIPS	: 48.00
+	Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics
+
+	"""
+
+const SAMPLE_PROC_MOUNTS: String = #"""
+	# comment line
+	/dev/nvme0n1p2 / btrfs rw,relatime,ssd,space_cache=v2 0 0
+	/dev/sda1 /var/lib/vm ext4 rw,noatime 0 0
+	/dev/sdb1 /mnt/vm\040images xfs rw,relatime 0 0
+	tmpfs /run tmpfs rw,nosuid,nodev 0 0
+	/dev/sdc1 /mnt/data ext4 rw 0 0
+	/dev/sdd1 /mnt/data2 xfs rw 0 0
+
+	"""#
+
+fun FindCheck(checks: List[HostTuningCheck], name: String) -> ?HostTuningCheck {
+	var i: I64 = 0
+	for i < checks.Len() {
+		if checks[i].name == name {
+			return .Some(checks[i])
+		}
+		i += 1
+	}
+	.None
+}
+
+@Test
+fun TestParseCpuInfoFlagsFixtures(t: ^testing.Test) {
+	let intel = ParseCpuInfoFlags(SAMPLE_CPUINFO_VIRT_INTEL)
+	t.Assert(intel.vmx)
+	t.Assert(!intel.svm)
+	t.Assert(!intel.avic)
+	t.Assert(intel.apicv)
+	t.Assert(intel.avx2)
+	t.Assert(intel.avx512f)
+	t.Assert(!intel.neon)
+
+	let amd = ParseCpuInfoFlags(SAMPLE_CPUINFO_VIRT_AMD)
+	t.Assert(!amd.vmx)
+	t.Assert(amd.svm)
+	t.Assert(amd.avic)
+	t.Assert(!amd.apicv)
+	t.Assert(amd.avx2)
+	t.Assert(!amd.avx512f)
+	t.Assert(!amd.neon)
+
+	let arm = ParseCpuInfoFlags(SAMPLE_CPUINFO_VIRT_ARM64)
+	t.Assert(!arm.vmx)
+	t.Assert(!arm.svm)
+	t.Assert(!arm.avx2)
+	t.Assert(arm.neon)
+
+	let empty = ParseCpuInfoFlags("")
+	t.Assert(!empty.vmx && !empty.svm && !empty.avx2 && !empty.neon)
+
+	// Exact token matching avoids substring false positives.
+	let partial = ParseCpuInfoFlags("flags: vmx_fake avx200 neon2\r\n")
+	t.Assert(!partial.vmx)
+	t.Assert(!partial.avx2)
+	t.Assert(!partial.neon)
+}
+
+@Test
+fun TestParseProcMountsAndFsTypeForPath(t: ^testing.Test) {
+	let mounts = ParseProcMounts(SAMPLE_PROC_MOUNTS)
+	t.Equal(FsTypeForPath(mounts, "/"), "btrfs")
+	t.Equal(FsTypeForPath(mounts, "/etc/hostname"), "btrfs")
+	t.Equal(FsTypeForPath(mounts, "/var/lib/vm/disk.raw"), "ext4")
+	t.Equal(FsTypeForPath(mounts, "/var/lib/vm/"), "ext4")
+	t.Equal(FsTypeForPath(mounts, "/mnt/vm images/guest.qcow2"), "xfs")
+	t.Equal(FsTypeForPath(mounts, "/run/lock"), "tmpfs")
+	// Segment boundary safety: /mnt/data must not match /mnt/data2.
+	t.Equal(FsTypeForPath(mounts, "/mnt/data/a"), "ext4")
+	t.Equal(FsTypeForPath(mounts, "/mnt/data2/a"), "xfs")
+	t.Equal(FsTypeForPath(mounts, "/mnt/data20/a"), "btrfs")
+	t.Equal(FsTypeForPath(mounts, ""), "")
+}
+
+@Test
+fun TestParseVulkanIcdJson(t: ^testing.Test) {
+	let hwJson = """
+		{
+		  "file_format_version": "1.0.0",
+		  "ICD": {
+		    "library_path": "/usr/lib/x86_64-linux-gnu/libvulkan_radeon.so",
+		    "api_version": "1.3.274"
+		  }
+		}
+		"""
+	let hw = ParseVulkanIcdJson("/usr/share/vulkan/icd.d/radeon_icd.x86_64.json", hwJson)
+	t.Equal(hw.path, "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json")
+	t.Equal(hw.apiVersion, "1.3.274")
+	t.Equal(hw.libraryPath, "/usr/lib/x86_64-linux-gnu/libvulkan_radeon.so")
+	t.Assert(!hw.isSoftware)
+
+	let swiftJson = """
+		{
+		  "file_format_version": "1.0.0",
+		  "ICD": {
+		    "library_path": "/opt/lib/libvk_swiftshader.so",
+		    "api_version": "1.3.0"
+		  }
+		}
+		"""
+	let sw1 = ParseVulkanIcdJson("/usr/share/vulkan/icd.d/vk_swiftshader_icd.json", swiftJson)
+	t.Equal(sw1.apiVersion, "1.3.0")
+	t.Assert(sw1.isSoftware)
+
+	let lavapipeJson = """
+		{
+		  "file_format_version": "1.0.0",
+		  "ICD": {
+		    "library_path": "/usr/lib/libvulkan_lvp.so",
+		    "api_version": "1.3.255"
+		  }
+		}
+		"""
+	let sw2 = ParseVulkanIcdJson("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json", lavapipeJson)
+	t.Assert(sw2.isSoftware)
+
+	let bad = ParseVulkanIcdJson("/usr/share/vulkan/icd.d/custom.json", "{not json")
+	t.Equal(bad.apiVersion, "")
+	t.Equal(bad.libraryPath, "")
+	t.Assert(!bad.isSoftware)
+}
+
+@Test
+fun TestParseCgroupV2Controllers(t: ^testing.Test) {
+	let full = ParseCgroupV2Controllers("cpuset cpu io memory hugetlb pids cgroup.freeze\n")
+	t.Assert(full.mounted)
+	t.Assert(full.hasCpu)
+	t.Assert(full.hasMemory)
+	t.Assert(full.hasPids)
+	t.Assert(full.hasFreeze)
+	t.Equal(full.controllers.Len(), 7)
+
+	let partial = ParseCgroupV2Controllers("cpu memory memory\n")
+	t.Assert(partial.mounted)
+	t.Assert(partial.hasCpu)
+	t.Assert(partial.hasMemory)
+	t.Assert(!partial.hasPids)
+	t.Assert(!partial.hasFreeze)
+	t.Equal(partial.controllers.Len(), 2)
+
+	let empty = ParseCgroupV2Controllers("   \n\t ")
+	t.Assert(!empty.mounted)
+	t.Assert(!empty.hasCpu && !empty.hasMemory && !empty.hasPids && !empty.hasFreeze)
+	t.Equal(empty.controllers.Len(), 0)
+}
+
+@Test
+fun TestEvaluateHostTuning(t: ^testing.Test) {
+	// Fully tuned Linux x86_64 host.
+	var ideal = HostVirtCaps.Empty()
+	ideal.os = "linux"
+	ideal.arch = "x86_64"
+	ideal.kvmPresent = true
+	ideal.kvmReadable = true
+	ideal.kvmWritable = true
+	ideal.udmabufPresent = true
+	ideal.cpuVmx = true
+	ideal.cpuApicv = true
+	ideal.cpuAvx2 = true
+	ideal.ksmEnabled = true
+	ideal.thpMode = "madvise"
+	ideal.zramPresent = true
+	ideal.mglruEnabled = true
+	ideal.ioUringDisabled = false
+	ideal.rootFsType = "btrfs"
+	ideal.hasHardwareVulkan = true
+	let idealReport = EvaluateHostTuning(ideal)
+	t.Assert(idealReport.kvmReady)
+	t.Equal(idealReport.score, 100)
+	t.Equal(idealReport.checks.Len(), 10)
+
+	// Host with KVM present but missing permissions and software Vulkan only.
+	var warnCaps = HostVirtCaps.Empty()
+	warnCaps.os = "linux"
+	warnCaps.arch = "x86_64"
+	warnCaps.kvmPresent = true
+	warnCaps.kvmReadable = true
+	warnCaps.kvmWritable = false
+	warnCaps.cpuSvm = true
+	warnCaps.thpMode = "never"
+	warnCaps.ioUringDisabled = true
+	warnCaps.rootFsType = "ext4"
+	warnCaps.hasSoftwareVulkan = true
+	let warnReport = EvaluateHostTuning(warnCaps)
+	t.Assert(!warnReport.kvmReady)
+	t.Assert(warnReport.score > 0 && warnReport.score < 100)
+	if let .Some(kvmChk) = FindCheck(warnReport.checks, "kvm_device") {
+		t.Equal(kvmChk.status, "warn")
+	} else {
+		t.Fail("missing kvm_device check")
+	}
+	if let .Some(vkChk) = FindCheck(warnReport.checks, "vulkan") {
+		t.Equal(vkChk.status, "warn")
+	} else {
+		t.Fail("missing vulkan check")
+	}
+
+	// Non-Linux host produces all "na" checks and score 0.
+	var macCaps = HostVirtCaps.Empty()
+	macCaps.os = "macos"
+	macCaps.arch = "aarch64"
+	let macReport = EvaluateHostTuning(macCaps)
+	t.Assert(!macReport.kvmReady)
+	t.Equal(macReport.score, 0)
+	if let .Some(chk) = FindCheck(macReport.checks, "kvm_device") {
+		t.Equal(chk.status, "na")
+	} else {
+		t.Fail("missing kvm_device check on macOS")
+	}
+}
+
+@Test
+fun TestThpAndFlagHelpers(t: ^testing.Test) {
+	t.Equal(ParseThpModeText("always [madvise] never\n"), "madvise")
+	t.Equal(ParseThpModeText("[always] madvise never"), "always")
+	t.Equal(ParseThpModeText("invalid"), "")
+	t.Assert(ParseFlagEnabledText("1\n"))
+	t.Assert(ParseFlagEnabledText("Y"))
+	t.Assert(!ParseFlagEnabledText("0\n"))
+}
+
+@Test
+fun TestLiveHostVirtAndCgroupProbes(t: ^testing.Test) {
+	let caps = ProbeHostVirtCaps()
+	let cg = ProbeCgroupV2()
+	if BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS {
+		t.Equal(caps.os, os.HostOs())
+		t.Equal(caps.arch, os.HostArch())
+		if BuildTarget.OS != .Linux {
+			t.Assert(!caps.kvmPresent)
+			t.Assert(!cg.mounted)
+		}
+	} else {
+		t.Equal(caps.os, "")
+		t.Assert(!cg.mounted)
+	}
+}
