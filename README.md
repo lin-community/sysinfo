@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # sysinfo
 
-Zero-dependency, 100% pure-Lin cross-platform system information library for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0-rc.2`).
+Zero-dependency, 100% pure-Lin cross-platform system information library for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0`).
 
 Provides:
 
@@ -17,7 +17,7 @@ Provides:
 
 ## Requirements
 
-- Lin `>= 0.22.0-rc.2`
+- Lin `>= 0.22.0`
 - Zero external dependencies
 
 ## Quick Start
@@ -26,7 +26,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/sysinfo" = "^0.2.0"
+"lin-community/sysinfo" = "^0.2.2"
 ```
 
 Collect a host snapshot or inject a mock provider:

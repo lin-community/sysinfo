@@ -2,7 +2,7 @@
 
 # sysinfo
 
-面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0-rc.2`）的零依赖、100% 纯 Lin 跨平台系统信息采集库。
+面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0`）的零依赖、100% 纯 Lin 跨平台系统信息采集库。
 
 核心特性：
 
@@ -17,7 +17,7 @@
 
 ## 环境要求
 
-- Lin `>= 0.22.0-rc.2`
+- Lin `>= 0.22.0`
 - 零外部依赖
 
 ## 快速开始
@@ -26,7 +26,7 @@
 
 ```toml
 [dependencies]
-"lin-community/sysinfo" = "^0.2.0"
+"lin-community/sysinfo" = "^0.2.2"
 ```
 
 采集主机快照或注入测试 Provider：
